@@ -1,0 +1,82 @@
+Virarth: WHPX cancels a vCPU's run only while it is in one (or about to start one). A cancel while the vCPU
+thread was outside WHvRunVirtualProcessor stayed pending and made its next run return at once, before the
+guest ran an instruction or took the interrupt injected for it; with a device raising its IRQ again and
+again (the RTC) the guest hardly ran (Windows NT 4.0's setup hung with kernel-irqchip=off).
+Apply after virarth-whpx-vga-burst.patch.
+
+--- a/accel/whpx/whpx-accel-ops.c
++++ b/accel/whpx/whpx-accel-ops.c
+@@ -19,6 +19,7 @@
+ #include "system/whpx-internal.h"
+ #include "system/whpx-all.h"
+ #include "system/whpx-accel-ops.h"
++#include "system/whpx-common.h"
+ 
+ static void *whpx_cpu_thread_fn(void *arg)
+ {
+@@ -72,8 +73,21 @@
+ 
+ static void whpx_kick_vcpu_thread(CPUState *cpu)
+ {
++    /*
++     * Virarth: cancel only a run that is under way or about to start. A cancel
++     * while the vCPU thread is outside WHvRunVirtualProcessor stays pending and
++     * makes its next run return at once, before the guest runs a single
++     * instruction or takes the interrupt injected for it. A device raising its
++     * IRQ again and again (the RTC) then kept the guest from ever running
++     * (Windows NT 4.0 hung in setup, kernel-irqchip=off). Outside a run the
++     * thread sees the request before its next run (an interrupt in pre_run;
++     * a stop or queued work right after it), or is woken through halt_cond.
++     */
+     if (!qemu_cpu_is_self(cpu)) {
+-        whpx_vcpu_kick(cpu);
++        smp_mb();
++        if (qatomic_read(&cpu->accel->in_run)) {
++            whpx_vcpu_kick(cpu);
++        }
+     }
+ }
+ 
+--- a/include/system/whpx-common.h
++++ b/include/system/whpx-common.h
+@@ -9,6 +9,8 @@
+     bool ready_for_pic_interrupt;
+     uint64_t tpr;
+     bool interruption_pending;
++    /* Virarth: set from just before pre_run until WHvRunVirtualProcessor returns (whpx_kick_vcpu_thread) */
++    int in_run;
+     /* Must be the last field as it may have a tail */
+     WHV_RUN_VP_EXIT_CONTEXT exit_ctx;
+ };
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -3215,6 +3215,10 @@
+             cpu->vcpu_dirty = false;
+         }
+ 
++        /* before pre_run reads the requests: a kick from here on cancels the run (whpx_kick_vcpu_thread) */
++        qatomic_set(&vcpu->in_run, 1);
++        smp_mb();
++
+         if (exclusive_step_mode == WHPX_STEP_NONE) {
+             whpx_vcpu_pre_run(cpu);
+ 
+@@ -3222,6 +3226,10 @@
+             if (qatomic_load_acquire(&cpu->exit_request)) {
+                 whpx_vcpu_kick(cpu);
+             }
++            /* a kick for these that came outside a run canceled nothing (whpx_kick_vcpu_thread) */
++            if (qatomic_read(&cpu->stop) || !cpu_work_list_empty(cpu)) {
++                whpx_vcpu_kick(cpu);
++            }
+         }
+ 
+         if (exclusive_step_mode != WHPX_STEP_NONE || cpu_single_stepping(cpu)) {
+@@ -3236,6 +3244,7 @@
+             hr = whp_dispatch.WHvRunVirtualProcessor(
+                 whpx->partition, cpu->cpu_index,
+                 &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
++            qatomic_set(&vcpu->in_run, 0);
+             if (vbs_on > 0) {
+                 WHV_RUN_VP_EXIT_REASON r = vcpu->exit_ctx.ExitReason;
+ 

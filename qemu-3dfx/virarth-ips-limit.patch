@@ -1,0 +1,223 @@
+Virarth: -accel tcg,ips-limit=N caps the guest at N instructions a second without icount. The TBs count
+down the icount decrementer (as under icount) and, when a slice runs out, the vCPU sleeps off what it ran
+ahead of real time. Unlike icount it does nothing else: I/O doesn't end a TB, the clock stays real time.
+Virarth's 'period' CPU speed (old DOS programs stop on fast CPUs) used -icount shift=N, under which a guest
+drawing on VGA ran ~8x slower and its clock fell behind; with this it keeps the speed the emulation allows.
+ips-precise=on keeps to the limit over ~50 us spans too (slices of N/20000, no credit, short debts spun off
+instead of slept): Windows 95 times a 1,000,000-iteration loop in ms at boot and divides by it, so a burst
+of credit stops it with a protection error.
+Apply after virarth-icount-catchup.patch.
+
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -34,6 +34,7 @@
+ #include "tcg/tcg.h"
+ #include "qemu/atomic.h"
+ #include "qemu/rcu.h"
++#include "qemu/processor.h"
+ #include "exec/log.h"
+ #include "qemu/main-loop.h"
+ #include "exec/icount.h"
+@@ -909,6 +910,56 @@
+     return false;
+ }
+ 
++#ifndef CONFIG_USER_ONLY
++/*
++ * Virarth: -accel tcg,ips-limit=N caps the guest at N instructions per second without icount (Virarth's 'period'
++ * CPU speed; old DOS programs stop on fast CPUs). The TBs count down icount_decr.u16.low (translator.c); when a
++ * slice runs out we are here. A token bucket: real time adds N tokens a second (up to VIRARTH_IPS_BURST_NS worth,
++ * so a guest that halted can't then run flat out for long), each instruction takes one, and a debt of a
++ * millisecond or more is slept off (Windows sleeps in whole milliseconds). The clock stays real time, so the
++ * guest just sees a slower CPU. One vCPU (as Virarth runs), hence the plain statics.
++ * Between sleeps the guest runs at the host's speed, though: up to 20 ms of credit plus 1 ms of debt. ips-precise
++ * keeps to the rate over every ~50 us instead: slices that short, no credit beyond one slice, and the debt spun off
++ * (the vCPU thread stays busy). Windows 95 times a short fixed loop at boot and stops with a protection error when
++ * it runs too fast; under the plain limit of 1000 MIPS that still happened about one boot in five.
++ */
++#define VIRARTH_IPS_BURST_NS 20000000
++
++static void virarth_ips_throttle(CPUState *cpu)
++{
++    static int64_t tokens, last_ns;
++    static uint16_t given;
++    int64_t rate = virarth_ips_limit;
++    bool precise = virarth_ips_precise;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    int64_t elapsed = last_ns ? now - last_ns : 0;
++    uint16_t left = cpu->neg.icount_decr.u16.low;
++    /* About 0.25 ms (precise: 50 us) of instructions per slice, at most what the 16-bit counter holds. */
++    uint16_t slice = MIN(0xffff, MAX(512, rate / (precise ? 20000 : 4000)));
++    int64_t cap = precise ? slice : rate / (NANOSECONDS_PER_SECOND / VIRARTH_IPS_BURST_NS);
++
++    last_ns = now;
++    elapsed = MIN(MAX(elapsed, 0), VIRARTH_IPS_BURST_NS);
++    tokens = MIN(tokens + elapsed * rate / NANOSECONDS_PER_SECOND, cap);
++    if (left <= given) {
++        tokens -= given - left;
++    }
++    if (tokens < 0) {
++        int64_t debt_ns = -tokens * NANOSECONDS_PER_SECOND / rate;
++        if (debt_ns >= SCALE_MS) {
++            g_usleep(debt_ns / SCALE_US);
++        } else if (precise) {
++            int64_t until = now + debt_ns;
++            while (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < until) {
++                cpu_relax();
++            }
++        }
++    }
++    given = slice;
++    cpu->neg.icount_decr.u16.low = slice;
++}
++#endif
++
+ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+                                     vaddr pc, TranslationBlock **last_tb,
+                                     int *tb_exit)
+@@ -932,6 +983,13 @@
+         return;
+     }
+ 
++#ifndef CONFIG_USER_ONLY
++    if (virarth_ips_limit && !icount_enabled()) {
++        virarth_ips_throttle(cpu);
++        return;
++    }
++#endif
++
+     /* Instruction counter expired.  */
+     assert(icount_enabled());
+ #ifndef CONFIG_USER_ONLY
+--- a/accel/tcg/internal-common.h
++++ b/accel/tcg/internal-common.h
+@@ -18,6 +18,10 @@
+ extern int64_t max_advance;
+ 
+ extern bool one_insn_per_tb;
++/* Virarth: -accel tcg,ips-limit=N, guest instructions per second at most (0: no limit). cpu-exec.c, translator.c */
++extern uint64_t virarth_ips_limit;
++/* -accel tcg,ips-precise=on: keep to the limit over ~50 us spans too, spinning (cpu-exec.c). */
++extern bool virarth_ips_precise;
+ 
+ extern bool icount_align_option;
+ 
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -83,6 +83,8 @@
+ }
+ 
+ bool one_insn_per_tb;
++uint64_t virarth_ips_limit;
++bool virarth_ips_precise;
+ 
+ #ifndef CONFIG_USER_ONLY
+ static void tcg_vm_change_state(void *opaque, bool running, RunState state)
+@@ -256,6 +258,40 @@
+     qatomic_set(&one_insn_per_tb, value);
+ }
+ 
++static void tcg_get_ips_limit(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp)
++{
++    uint64_t value = virarth_ips_limit;
++
++    visit_type_uint64(v, name, &value, errp);
++}
++
++static void tcg_set_ips_limit(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp)
++{
++    uint64_t value;
++
++    if (!visit_type_uint64(v, name, &value, errp)) {
++        return;
++    }
++    /* At least ~1 MIPS: a budget slice (cpu-exec.c) must not stand for seconds. */
++    if (value && value < 1000000) {
++        error_setg(errp, "ips-limit must be 0 (no limit) or at least 1000000");
++        return;
++    }
++    virarth_ips_limit = value;
++}
++
++static bool tcg_get_ips_precise(Object *obj, Error **errp)
++{
++    return virarth_ips_precise;
++}
++
++static void tcg_set_ips_precise(Object *obj, bool value, Error **errp)
++{
++    virarth_ips_precise = value;
++}
++
+ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
+ {
+     AccelClass *ac = ACCEL_CLASS(oc);
+@@ -286,6 +322,23 @@
+                                    tcg_set_one_insn_per_tb);
+     object_class_property_set_description(oc, "one-insn-per-tb",
+         "Only put one guest insn in each translation block");
++
++    /*
++     * Virarth: cap the guest's speed without icount. icount also counts, but it makes every I/O access end its
++     * TB and be translated again, so a guest drawing on VGA ran ~8x slower (Windows 98, Cirrus); this only counts.
++     */
++    object_class_property_add(oc, "ips-limit", "uint64",
++        tcg_get_ips_limit, tcg_set_ips_limit, NULL, NULL);
++    object_class_property_set_description(oc, "ips-limit",
++        "Guest instructions per second at most, without icount (0: no limit)");
++    /*
++     * Virarth: keep to ips-limit over every ~50 us too (spin instead of sleeping off whole milliseconds, no saved-up
++     * credit). Windows 95 times a short fixed loop at boot and fails ("Windows protection error") if it runs at a
++     * fast host's speed, which a burst of the plain limit still allowed now and then.
++     */
++    object_class_property_add_bool(oc, "ips-precise", tcg_get_ips_precise, tcg_set_ips_precise);
++    object_class_property_set_description(oc, "ips-precise",
++        "Keep to ips-limit over short spans too, spinning instead of sleeping (uses the host CPU)");
+ }
+ 
+ static const TypeInfo tcg_accel_type = {
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -44,6 +44,13 @@
+ {
+     TCGv_i32 count = NULL;
+     TCGOp *icount_start_insn = NULL;
++    /*
++     * Virarth (-accel tcg,ips-limit=N): count the instructions in the same decrementer as icount, without the rest
++     * of icount (I/O only at the end of a TB, etc.), so the speed can be capped cheaply. cpu_loop_exec_tb refills it.
++     * TBs that skip the exit check (CF_NOIRQ) are not counted, so the decrementer can't wrap round.
++     */
++    bool count_insns = (cflags & CF_USE_ICOUNT) ||
++                       (virarth_ips_limit && !(cflags & CF_NOIRQ));
+ 
+     if ((cflags & CF_USE_ICOUNT) || !(cflags & CF_NOIRQ)) {
+         count = tcg_temp_new_i32();
+@@ -52,7 +59,7 @@
+                        sizeof(CPUState));
+     }
+ 
+-    if (cflags & CF_USE_ICOUNT) {
++    if (count_insns) {
+         /*
+          * We emit a sub with a dummy immediate argument. Keep the insn index
+          * of the sub so that we later (when we know the actual insn count)
+@@ -76,7 +83,7 @@
+         tcg_gen_brcondi_i32(TCG_COND_LT, count, 0, tcg_ctx->exitreq_label);
+     }
+ 
+-    if (cflags & CF_USE_ICOUNT) {
++    if (count_insns) {
+         tcg_gen_st16_i32(count, tcg_env,
+                          offsetof(CPUState, neg.icount_decr.u16.low) -
+                          sizeof(CPUState));
+@@ -88,7 +95,7 @@
+ static void gen_tb_end(const TranslationBlock *tb, uint32_t cflags,
+                        TCGOp *icount_start_insn, int num_insns)
+ {
+-    if (cflags & CF_USE_ICOUNT) {
++    if (icount_start_insn) {    /* Virarth: also under ips-limit (gen_tb_start) */
+         /*
+          * Update the num_insn immediate parameter now that we know
+          * the actual insn count.

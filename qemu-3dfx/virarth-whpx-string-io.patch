@@ -1,0 +1,172 @@
+Virarth: with WHPX, string I/O (rep insw / rep outsw ...) went through QEMU's x86 emulator one element at a
+time, each element asking Hyper-V to translate its address: 1.5-2 ms per 512-byte disk sector. NTLDR loads
+Windows 2000 through the BIOS that way (~20 s of every boot). Now a whole run is done at once with one
+translation per guest page; unusual cases (long mode, DF=1, odd segments) still go to the emulator.
+Apply after virarth-whpx-gva.patch.
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1125,6 +1125,153 @@
+     whpx_set_reg(cpu, WHvX64RegisterRip, reg);
+ }
+ 
++static MMUTranslateResult whpx_mmu_gva_to_gpa(CPUState *cpu, target_ulong gva, uint64_t *gpa,
++                                              MMUTranslateFlags flags);
++
++/*
++ * Virarth: string I/O (rep insw / rep outsw ...) went through the x86 emulator one element at a time, and every
++ * element asked Hyper-V to translate its address: 1.5-2 ms per 512-byte disk sector. NTLDR loads Windows 2000
++ * through the BIOS this way (about 20 s of each boot). Here a whole run is done at once, with one translation per
++ * guest page. Anything unusual (long mode, DF=1, odd segments, a failed translation before any work) returns false
++ * with nothing done, and the emulator handles the instruction as before. If a translation fails part way, the
++ * registers are advanced over what was done and the guest re-executes the rest (it exits again here).
++ */
++static bool whpx_fast_string_io(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
++{
++    WHV_X64_IO_PORT_ACCESS_CONTEXT *ctx = &exit_ctx->IoPortAccess;
++    WHV_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
++    const WHV_X64_SEGMENT_REGISTER *seg;
++    CPUX86State *env = &X86_CPU(cpu)->env;
++    unsigned size = ctx->AccessInfo.AccessSize;
++    bool in = !ctx->AccessInfo.IsWrite;
++    bool rep = ctx->AccessInfo.RepPrefix;
++    bool a32 = vp->Cs.Default;
++    int ovr = -1;
++    unsigned i, len = MIN(ctx->InstructionByteCount, sizeof(ctx->InstructionBytes));
++    uint64_t mask, cx, off, count, avail, done = 0, start_off;
++    uint8_t op, buf[4096];
++    WHV_REGISTER_NAME names[3];
++    WHV_REGISTER_VALUE values[3];
++    int nreg = 0;
++    HRESULT hr;
++
++    if (cpu->vcpu_dirty || vp->ExecutionState.EferLma || (vp->Rflags & 0x400) ||
++        (size != 1 && size != 2 && size != 4)) {
++        return false;
++    }
++    for (i = 0; i < len; i++) {
++        uint8_t b = ctx->InstructionBytes[i];
++        if (b == 0x66 || b == 0xf2 || b == 0xf3) {
++            continue;
++        }
++        if (b == 0x67) {
++            a32 = !a32;
++            continue;
++        }
++        if (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 || b == 0x65) {
++            ovr = b;
++            continue;
++        }
++        break;
++    }
++    if (i >= len) {
++        return false;
++    }
++    op = ctx->InstructionBytes[i];
++    if (in ? (op != 0x6c && op != 0x6d) : (op != 0x6e && op != 0x6f)) {
++        return false;
++    }
++    if (in) {
++        seg = &ctx->Es;
++    } else if (ovr < 0 || ovr == 0x3e) {
++        seg = &ctx->Ds;
++    } else if (ovr == 0x26) {
++        seg = &ctx->Es;
++    } else {
++        return false;
++    }
++    if (vp->ExecutionState.Cr0Pe && !(vp->Rflags & 0x20000)) {
++        /* protected mode: a present data segment, expand-up, writable for ins */
++        if (!seg->Present || !seg->NonSystemSegment || (seg->SegmentType & 0x8) ||
++            (seg->SegmentType & 0x4) || (in && !(seg->SegmentType & 0x2))) {
++            return false;
++        }
++    }
++
++    mask = a32 ? 0xffffffffULL : 0xffffULL;
++    cx = ctx->Rcx & mask;
++    off = (in ? ctx->Rdi : ctx->Rsi) & mask;
++    start_off = off;
++    count = rep ? cx : 1;
++    if (count) {
++        /* stay inside the segment limit and the 16-bit offset range; the rest goes round again */
++        avail = off <= seg->Limit ? ((uint64_t)seg->Limit - off + 1) / size : 0;
++        if (!a32) {
++            avail = MIN(avail, (0x10000 - off) / size);
++        }
++        count = MIN(count, avail);
++        if (!count) {
++            return false;
++        }
++    }
++
++    while (done < count) {
++        uint32_t lin = (uint32_t)(seg->Base + off);
++        uint64_t room = 4096 - (lin & 0xfff), n = MIN(count - done, room / size), gpa;
++
++        if (!n || whpx_mmu_gva_to_gpa(cpu, lin, &gpa, in ? MMU_TRANSLATE_VALIDATE_WRITE : 0)
++                  != MMU_TRANSLATE_SUCCESS) {
++            break; /* an element across a page boundary, or a fault: left to the emulator */
++        }
++        if (in) {
++            handle_io(cpu, ctx->PortNumber, buf, 0, size, n);
++            address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, buf, n * size);
++        } else {
++            address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, buf, n * size);
++            handle_io(cpu, ctx->PortNumber, buf, 1, size, n);
++        }
++        done += n;
++        off += n * size;
++    }
++    if (rep && cx == 0) {
++        /* rep with CX = 0: nothing to move, just step over it */
++    } else if (!done) {
++        return false;
++    }
++
++    {
++        uint64_t idx = (in ? ctx->Rdi : ctx->Rsi);
++        uint64_t new_idx = (idx & ~mask) | ((start_off + done * size) & mask);
++        uint64_t new_cx = (ctx->Rcx & ~mask) | ((cx - done) & mask);
++        bool finished = !rep || cx == done;
++        uint64_t rip = vp->Rip + (finished ? vp->InstructionLength : 0);
++
++        if (cpu->vcpu_dirty) {
++            /* a device synchronized the CPU state during the I/O (vmport): QEMU's copy wins, update that */
++            env->regs[in ? R_EDI : R_ESI] = new_idx;
++            if (rep) {
++                env->regs[R_ECX] = new_cx;
++            }
++            env->eip = rip;
++            return true;
++        }
++        names[nreg] = in ? WHvX64RegisterRdi : WHvX64RegisterRsi;
++        values[nreg++].Reg64 = new_idx;
++        if (rep) {
++            names[nreg] = WHvX64RegisterRcx;
++            values[nreg++].Reg64 = new_cx;
++        }
++        names[nreg] = WHvX64RegisterRip;
++        values[nreg++].Reg64 = rip;
++        hr = whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition, cpu->cpu_index,
++                                                          names, nreg, values);
++        if (FAILED(hr)) {
++            error_report("WHPX: failed to set registers after string I/O, hr=%08lx", hr);
++        }
++    }
++    return true;
++}
++
+ static int whpx_handle_portio(CPUState *cpu,
+                               WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+ {
+@@ -1168,6 +1315,9 @@
+         return 0;
+     }
+ 
++    if (whpx_fast_string_io(cpu, exit_ctx)) {
++        return 0;
++    }
+     ret = emulate_instruction(cpu, ctx->InstructionBytes, exit_ctx->VpContext.InstructionLength);
+     if (ret < 0) {
+         error_report("failed to emulate I/O port access");

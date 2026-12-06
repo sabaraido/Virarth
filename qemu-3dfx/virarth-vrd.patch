@@ -1,0 +1,1338 @@
+VRD, Virarth's disk image format: fast with writeback, and safe when QEMU or the host dies.
+See docs/vrd-format.md in Virarth.
+
+diff --git a/block/meson.build b/block/meson.build
+index bc419ae..f9d19aa 100644
+--- a/block/meson.build
++++ b/block/meson.build
+@@ -50,6 +50,8 @@ endif
+ if get_option('vdi').allowed()
+   block_ss.add(files('vdi.c'))
+ endif
++# Virarth's crash-safe disk format (virarth-vrd.patch)
++block_ss.add(files('vrd.c'))
+ if get_option('vhdx').allowed()
+   block_ss.add(files(
+     'vhdx-endian.c',
+diff --git a/block/vrd.c b/block/vrd.c
+new file mode 100644
+index 0000000..5c78b10
+--- /dev/null
++++ b/block/vrd.c
+@@ -0,0 +1,1316 @@
++/*
++ * VRD: Virarth's disk image format.
++ *
++ * Fast like a writeback raw file, and safe when QEMU or the host dies:
++ *  - Data and allocation metadata go to the image file at once (the host's file cache) and are never held
++ *    in QEMU's memory, so a QEMU that is killed loses nothing.
++ *  - Every second (and on a guest flush) a checkpoint flushes the file and records the epoch that is durable.
++ *    Map entries carry the epoch they were written in and the CRC of the cluster they point at; after a host
++ *    crash only entries newer than the durable epoch are checked, and those whose data did not reach the disk
++ *    fall back to what they pointed at before. A host crash loses at most the last second, never the image.
++ *  - Offline snapshots: copies of the map; clusters any snapshot points at are copied on write.
++ *
++ * Layout (little endian, 64 KiB clusters): cluster 0 holds header slots A (0) and B (4 KiB), written in turn;
++ * the map (32 bytes per guest cluster), the snapshot table and snapshot maps are runs of clusters named by
++ * the header; data clusters fill the rest. See docs/vrd-format.md in Virarth.
++ *
++ * Copyright (c) 2026 Virarth contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "block/block_int.h"
++#include "system/block-backend.h"
++#include "qemu/module.h"
++#include "qemu/option.h"
++#include "qemu/bswap.h"
++#include "qemu/bitmap.h"
++#include "qemu/crc32c.h"
++#include "qemu/memalign.h"
++#include "qemu/coroutine.h"
++#include "qemu/cutils.h"
++#include "qemu/timer.h"
++#include "migration/blocker.h"
++
++#define VRD_MAGIC           "VRD\0"
++#define VRD_SNAP_MAGIC      "VRDS"
++#define VRD_VERSION         1
++#define VRD_CLUSTER_BITS    16
++#define VRD_CLUSTER_SIZE    (1 << VRD_CLUSTER_BITS)
++#define VRD_ENTRY_SIZE      32
++#define VRD_HEADER_SLOT     4096
++#define VRD_CHECKPOINT_MS   1000
++#define VRD_MAX_DISK_SIZE   (2ULL << 40)        /* 2 TiB: far beyond what the guests here can use */
++#define VRD_MAX_SNAPSHOTS   1000
++#define VRD_SNAP_NAME_LEN   200
++#define VRD_BOOT_SLACK_SEC  120                 /* boot times this close are the same boot */
++
++typedef struct QEMU_PACKED VrdHeader {
++    char magic[4];
++    uint32_t version;
++    uint64_t seq;               /* the slot with the higher valid seq wins */
++    uint64_t disk_size;
++    uint32_t cluster_size;
++    uint32_t entry_size;
++    uint64_t map_cluster;       /* first cluster of the current map */
++    uint64_t map_entries;
++    uint32_t durable_epoch;     /* entries of this epoch and older are on the disk */
++    uint32_t dirty;             /* open for writing, not closed yet */
++    int64_t host_boot_time;     /* Unix seconds the host booted, recorded by the last writer */
++    uint64_t snap_table_cluster;
++    uint32_t snap_count;
++    uint32_t reserved0;
++    uint8_t reserved[44];
++    uint32_t crc;               /* crc32c of everything before it */
++} VrdHeader;
++QEMU_BUILD_BUG_ON(sizeof(VrdHeader) != 128);
++
++typedef struct QEMU_PACKED VrdEntry {
++    uint64_t cluster;           /* data cluster in the file; 0 = unallocated (reads as zeros) */
++    uint64_t prev;              /* what cluster was before this entry was written (for recovery) */
++    uint32_t epoch;
++    uint32_t crc;               /* crc32c of the whole cluster when it was allocated */
++    uint64_t reserved;
++} VrdEntry;
++QEMU_BUILD_BUG_ON(sizeof(VrdEntry) != VRD_ENTRY_SIZE);
++
++typedef struct QEMU_PACKED VrdSnapTableHeader {
++    char magic[4];
++    uint32_t count;
++    uint32_t crc;               /* crc32c of the entries */
++    uint32_t reserved;
++} VrdSnapTableHeader;
++
++typedef struct QEMU_PACKED VrdSnap {
++    uint32_t id;
++    uint32_t reserved0;
++    uint64_t map_cluster;
++    uint64_t date_sec;
++    uint32_t date_nsec;
++    uint32_t reserved1;
++    uint64_t vm_clock_nsec;
++    uint64_t reserved2;
++    char name[VRD_SNAP_NAME_LEN];
++    uint8_t reserved3[8];
++} VrdSnap;
++QEMU_BUILD_BUG_ON(sizeof(VrdSnap) != 256);
++
++typedef struct BDRVVrdState {
++    VrdHeader hdr;              /* CPU byte order */
++    VrdEntry *map;              /* CPU byte order */
++    uint64_t map_clusters;
++    VrdSnap *snaps;             /* CPU byte order */
++    unsigned long *used;        /* clusters something points at */
++    unsigned long *snap_ref;    /* clusters a snapshot map points at: copy on write */
++    uint64_t bitmap_bits;
++    uint64_t file_end;          /* clusters up to the end of the file */
++    uint64_t alloc_hint;
++    uint32_t cur_epoch;
++    bool dirty_writes;          /* written since the last checkpoint */
++    bool writable;
++    CoMutex alloc_lock;
++    CoMutex checkpoint_lock;
++    QEMUTimer *timer;
++    Error *migration_blocker;
++} BDRVVrdState;
++
++/* ---- encoding ---- */
++
++static void vrd_header_to_le(const VrdHeader *h, VrdHeader *le)
++{
++    *le = *h;
++    le->version = cpu_to_le32(h->version);
++    le->seq = cpu_to_le64(h->seq);
++    le->disk_size = cpu_to_le64(h->disk_size);
++    le->cluster_size = cpu_to_le32(h->cluster_size);
++    le->entry_size = cpu_to_le32(h->entry_size);
++    le->map_cluster = cpu_to_le64(h->map_cluster);
++    le->map_entries = cpu_to_le64(h->map_entries);
++    le->durable_epoch = cpu_to_le32(h->durable_epoch);
++    le->dirty = cpu_to_le32(h->dirty);
++    le->host_boot_time = cpu_to_le64(h->host_boot_time);
++    le->snap_table_cluster = cpu_to_le64(h->snap_table_cluster);
++    le->snap_count = cpu_to_le32(h->snap_count);
++    le->crc = cpu_to_le32(crc32c(0xffffffff, (const uint8_t *)le, offsetof(VrdHeader, crc)));
++}
++
++/* Returns false when the slot holds no valid header. */
++static bool vrd_header_from_le(const VrdHeader *le, VrdHeader *h)
++{
++    if (memcmp(le->magic, VRD_MAGIC, 4) != 0 ||
++        le32_to_cpu(le->crc) != crc32c(0xffffffff, (const uint8_t *)le, offsetof(VrdHeader, crc))) {
++        return false;
++    }
++    *h = *le;
++    h->version = le32_to_cpu(le->version);
++    h->seq = le64_to_cpu(le->seq);
++    h->disk_size = le64_to_cpu(le->disk_size);
++    h->cluster_size = le32_to_cpu(le->cluster_size);
++    h->entry_size = le32_to_cpu(le->entry_size);
++    h->map_cluster = le64_to_cpu(le->map_cluster);
++    h->map_entries = le64_to_cpu(le->map_entries);
++    h->durable_epoch = le32_to_cpu(le->durable_epoch);
++    h->dirty = le32_to_cpu(le->dirty);
++    h->host_boot_time = le64_to_cpu(le->host_boot_time);
++    h->snap_table_cluster = le64_to_cpu(le->snap_table_cluster);
++    h->snap_count = le32_to_cpu(le->snap_count);
++    return true;
++}
++
++static void vrd_entry_to_le(const VrdEntry *e, VrdEntry *le)
++{
++    le->cluster = cpu_to_le64(e->cluster);
++    le->prev = cpu_to_le64(e->prev);
++    le->epoch = cpu_to_le32(e->epoch);
++    le->crc = cpu_to_le32(e->crc);
++    le->reserved = 0;
++}
++
++static void vrd_entry_from_le(const VrdEntry *le, VrdEntry *e)
++{
++    e->cluster = le64_to_cpu(le->cluster);
++    e->prev = le64_to_cpu(le->prev);
++    e->epoch = le32_to_cpu(le->epoch);
++    e->crc = le32_to_cpu(le->crc);
++    e->reserved = 0;
++}
++
++static void vrd_snap_to_le(const VrdSnap *sn, VrdSnap *le)
++{
++    *le = *sn;
++    le->id = cpu_to_le32(sn->id);
++    le->map_cluster = cpu_to_le64(sn->map_cluster);
++    le->date_sec = cpu_to_le64(sn->date_sec);
++    le->date_nsec = cpu_to_le32(sn->date_nsec);
++    le->vm_clock_nsec = cpu_to_le64(sn->vm_clock_nsec);
++}
++
++static void vrd_snap_from_le(const VrdSnap *le, VrdSnap *sn)
++{
++    *sn = *le;
++    sn->id = le32_to_cpu(le->id);
++    sn->map_cluster = le64_to_cpu(le->map_cluster);
++    sn->date_sec = le64_to_cpu(le->date_sec);
++    sn->date_nsec = le32_to_cpu(le->date_nsec);
++    sn->vm_clock_nsec = le64_to_cpu(le->vm_clock_nsec);
++    sn->name[VRD_SNAP_NAME_LEN - 1] = '\0';
++}
++
++static uint32_t vrd_cluster_crc(const uint8_t *buf)
++{
++    return crc32c(0xffffffff, buf, VRD_CLUSTER_SIZE);
++}
++
++static uint64_t vrd_map_clusters(uint64_t entries)
++{
++    return DIV_ROUND_UP(entries * VRD_ENTRY_SIZE, VRD_CLUSTER_SIZE);
++}
++
++static uint64_t vrd_snap_table_clusters(uint32_t count)
++{
++    return DIV_ROUND_UP(sizeof(VrdSnapTableHeader) + (uint64_t)count * sizeof(VrdSnap),
++                        VRD_CLUSTER_SIZE);
++}
++
++/* When the host booted, in Unix seconds. 0 where it can't be told: every crash is then treated as a host crash. */
++static int64_t vrd_host_boot_time(void)
++{
++#ifdef _WIN32
++    return g_get_real_time() / G_USEC_PER_SEC - (int64_t)(GetTickCount64() / 1000);
++#else
++    return 0;
++#endif
++}
++
++static bool vrd_same_boot(int64_t recorded)
++{
++    int64_t now = vrd_host_boot_time();
++    return recorded != 0 && now != 0 && llabs(now - recorded) <= VRD_BOOT_SLACK_SEC;
++}
++
++/* ---- metadata I/O (usable inside and outside coroutines) ---- */
++
++static int GRAPH_RDLOCK vrd_write_header(BlockDriverState *bs)
++{
++    BDRVVrdState *s = bs->opaque;
++    g_autofree uint8_t *buf = g_malloc0(VRD_HEADER_SLOT);
++
++    s->hdr.seq++;
++    vrd_header_to_le(&s->hdr, (VrdHeader *)buf);
++    return bdrv_pwrite(bs->file, (s->hdr.seq & 1) * VRD_HEADER_SLOT, VRD_HEADER_SLOT, buf, 0);
++}
++
++static int GRAPH_RDLOCK vrd_write_entry(BlockDriverState *bs, uint64_t index, const VrdEntry *e)
++{
++    BDRVVrdState *s = bs->opaque;
++    VrdEntry le;
++
++    vrd_entry_to_le(e, &le);
++    return bdrv_pwrite(bs->file, s->hdr.map_cluster * VRD_CLUSTER_SIZE + index * VRD_ENTRY_SIZE,
++                       VRD_ENTRY_SIZE, &le, 0);
++}
++
++static int GRAPH_RDLOCK vrd_read_map(BlockDriverState *bs, uint64_t cluster, VrdEntry **pmap)
++{
++    BDRVVrdState *s = bs->opaque;
++    uint64_t n = s->hdr.map_entries;
++    VrdEntry *le = g_try_new(VrdEntry, n);
++    VrdEntry *map = g_try_new(VrdEntry, n);
++    int ret;
++
++    if (!le || !map) {
++        g_free(le);
++        g_free(map);
++        return -ENOMEM;
++    }
++    ret = bdrv_pread(bs->file, cluster * VRD_CLUSTER_SIZE, n * VRD_ENTRY_SIZE, le, 0);
++    if (ret < 0) {
++        g_free(le);
++        g_free(map);
++        return ret;
++    }
++    for (uint64_t i = 0; i < n; i++) {
++        vrd_entry_from_le(&le[i], &map[i]);
++    }
++    g_free(le);
++    *pmap = map;
++    return 0;
++}
++
++/* ---- cluster accounting ---- */
++
++static void vrd_mark(BDRVVrdState *s, unsigned long *bm, uint64_t first, uint64_t n)
++{
++    for (uint64_t c = first; c < first + n; c++) {
++        set_bit(c, bm);
++    }
++}
++
++static uint64_t vrd_max_cluster(BDRVVrdState *s, const VrdEntry *map, uint64_t max)
++{
++    for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
++        max = MAX(max, map[i].cluster);
++    }
++    return max;
++}
++
++/*
++ * Recomputes which clusters are in use (header, maps, snapshot table, data) and which ones snapshots share.
++ * The snapshot maps are read from the file.
++ */
++static int GRAPH_RDLOCK vrd_rebuild(BlockDriverState *bs, int64_t file_len, Error **errp)
++{
++    BDRVVrdState *s = bs->opaque;
++    uint64_t table_clusters = s->hdr.snap_count ? vrd_snap_table_clusters(s->hdr.snap_count) : 0;
++    uint64_t max = 0;
++    VrdEntry **snap_maps = g_new0(VrdEntry *, s->hdr.snap_count + 1);
++    int ret = 0;
++
++    max = MAX(max, s->hdr.map_cluster + s->map_clusters - 1);
++    if (table_clusters) {
++        max = MAX(max, s->hdr.snap_table_cluster + table_clusters - 1);
++    }
++    max = vrd_max_cluster(s, s->map, max);
++    for (uint32_t i = 0; i < s->hdr.snap_count; i++) {
++        ret = vrd_read_map(bs, s->snaps[i].map_cluster, &snap_maps[i]);
++        if (ret < 0) {
++            error_setg_errno(errp, -ret, "Could not read the map of snapshot %u", s->snaps[i].id);
++            goto out;
++        }
++        max = MAX(max, s->snaps[i].map_cluster + s->map_clusters - 1);
++        max = vrd_max_cluster(s, snap_maps[i], max);
++    }
++
++    s->file_end = MAX(DIV_ROUND_UP(file_len, VRD_CLUSTER_SIZE), max + 1);
++    s->bitmap_bits = s->file_end + 4096;
++    g_free(s->used);
++    g_free(s->snap_ref);
++    s->used = bitmap_new(s->bitmap_bits);
++    s->snap_ref = bitmap_new(s->bitmap_bits);
++
++    set_bit(0, s->used);
++    vrd_mark(s, s->used, s->hdr.map_cluster, s->map_clusters);
++    if (table_clusters) {
++        vrd_mark(s, s->used, s->hdr.snap_table_cluster, table_clusters);
++    }
++    for (uint32_t i = 0; i < s->hdr.snap_count; i++) {
++        vrd_mark(s, s->used, s->snaps[i].map_cluster, s->map_clusters);
++        for (uint64_t j = 0; j < s->hdr.map_entries; j++) {
++            if (snap_maps[i][j].cluster) {
++                set_bit(snap_maps[i][j].cluster, s->used);
++                set_bit(snap_maps[i][j].cluster, s->snap_ref);
++            }
++        }
++    }
++    for (uint64_t j = 0; j < s->hdr.map_entries; j++) {
++        if (s->map[j].cluster) {
++            set_bit(s->map[j].cluster, s->used);
++        }
++    }
++    s->alloc_hint = 1;
++
++out:
++    for (uint32_t i = 0; i < s->hdr.snap_count; i++) {
++        g_free(snap_maps[i]);
++    }
++    g_free(snap_maps);
++    return ret;
++}
++
++static void vrd_grow_bitmaps(BDRVVrdState *s, uint64_t bits)
++{
++    if (bits <= s->bitmap_bits) {
++        return;
++    }
++    bits = MAX(bits, s->bitmap_bits * 2);
++    s->used = bitmap_zero_extend(s->used, s->bitmap_bits, bits);
++    s->snap_ref = bitmap_zero_extend(s->snap_ref, s->bitmap_bits, bits);
++    s->bitmap_bits = bits;
++}
++
++/* A free cluster for data: a hole left by a deleted snapshot or a crash, else a new one at the end. */
++static uint64_t vrd_alloc_cluster(BDRVVrdState *s)
++{
++    uint64_t c = find_next_zero_bit(s->used, s->file_end, s->alloc_hint);
++
++    if (c >= s->file_end) {
++        c = s->file_end++;
++        vrd_grow_bitmaps(s, s->file_end);
++    }
++    set_bit(c, s->used);
++    s->alloc_hint = c + 1;
++    return c;
++}
++
++/*
++ * n contiguous free clusters for a map or the snapshot table: the first hole that fits (left by deleted
++ * snapshots or an old map), else new ones at the end. Holes are free in the durable state too, since
++ * clusters are only freed after a header switch that was flushed.
++ */
++static uint64_t vrd_alloc_run(BDRVVrdState *s, uint64_t n)
++{
++    uint64_t first = bitmap_find_next_zero_area(s->used, s->file_end, 1, n, 0);
++
++    if (first + n > s->file_end) {
++        first = s->file_end;
++        s->file_end += n;
++        vrd_grow_bitmaps(s, s->file_end);
++    }
++    vrd_mark(s, s->used, first, n);
++    return first;
++}
++
++/* Gives back free clusters at the end of the file. Only an optimisation, so errors are ignored. */
++static void GRAPH_RDLOCK vrd_trim_tail(BlockDriverState *bs)
++{
++    BDRVVrdState *s = bs->opaque;
++    unsigned long last = find_last_bit(s->used, s->file_end);
++
++    if (last + 1 < s->file_end &&
++        bdrv_truncate(bs->file, (int64_t)(last + 1) * VRD_CLUSTER_SIZE, false,
++                      PREALLOC_MODE_OFF, 0, NULL) == 0) {
++        s->file_end = last + 1;
++    }
++}
++
++/* ---- checkpoints ---- */
++
++static int coroutine_fn GRAPH_RDLOCK vrd_co_checkpoint(BlockDriverState *bs)
++{
++    BDRVVrdState *s = bs->opaque;
++    uint32_t epoch;
++    int ret;
++
++    if (!s->writable) {
++        return 0;
++    }
++    qemu_co_mutex_lock(&s->checkpoint_lock);
++    /* No allocation is half done while the epoch moves on: everything tagged with it was handed to the OS. */
++    qemu_co_mutex_lock(&s->alloc_lock);
++    if (!s->dirty_writes) {
++        qemu_co_mutex_unlock(&s->alloc_lock);
++        qemu_co_mutex_unlock(&s->checkpoint_lock);
++        return 0;
++    }
++    epoch = s->cur_epoch++;
++    s->dirty_writes = false;
++    qemu_co_mutex_unlock(&s->alloc_lock);
++
++    ret = bdrv_co_flush(bs->file->bs);
++    if (ret == 0) {
++        s->hdr.durable_epoch = epoch;
++        ret = vrd_write_header(bs);
++    }
++    if (ret == 0) {
++        ret = bdrv_co_flush(bs->file->bs);
++    }
++    if (ret < 0) {
++        s->dirty_writes = true;     /* try again next time */
++    }
++    qemu_co_mutex_unlock(&s->checkpoint_lock);
++    return ret;
++}
++
++static void coroutine_fn vrd_checkpoint_entry(void *opaque)
++{
++    BlockDriverState *bs = opaque;
++
++    bdrv_graph_co_rdlock();
++    vrd_co_checkpoint(bs);
++    bdrv_graph_co_rdunlock();
++    bdrv_dec_in_flight(bs);
++}
++
++static void vrd_timer_cb(void *opaque)
++{
++    BlockDriverState *bs = opaque;
++    BDRVVrdState *s = bs->opaque;
++
++    if (s->dirty_writes && !qatomic_read(&bs->quiesce_counter)) {
++        bdrv_inc_in_flight(bs);
++        aio_co_enter(bdrv_get_aio_context(bs), qemu_coroutine_create(vrd_checkpoint_entry, bs));
++    }
++    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + VRD_CHECKPOINT_MS);
++}
++
++static void vrd_start_timer(BlockDriverState *bs, AioContext *ctx)
++{
++    BDRVVrdState *s = bs->opaque;
++
++    if (s->writable && !s->timer) {
++        s->timer = aio_timer_new(ctx, QEMU_CLOCK_REALTIME, SCALE_MS, vrd_timer_cb, bs);
++        timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + VRD_CHECKPOINT_MS);
++    }
++}
++
++static void vrd_stop_timer(BlockDriverState *bs)
++{
++    BDRVVrdState *s = bs->opaque;
++
++    if (s->timer) {
++        timer_free(s->timer);
++        s->timer = NULL;
++    }
++}
++
++static void vrd_detach_aio_context(BlockDriverState *bs)
++{
++    vrd_stop_timer(bs);
++}
++
++static void vrd_attach_aio_context(BlockDriverState *bs, AioContext *new_context)
++{
++    vrd_start_timer(bs, new_context);
++}
++
++static int coroutine_fn GRAPH_RDLOCK vrd_co_flush_to_os(BlockDriverState *bs)
++{
++    return vrd_co_checkpoint(bs);
++}
++
++/* ---- open / close ---- */
++
++static int vrd_probe(const uint8_t *buf, int buf_size, const char *filename)
++{
++    if (buf_size >= 8 && memcmp(buf, VRD_MAGIC, 4) == 0 && ldl_le_p(buf + 4) == VRD_VERSION) {
++        return 100;
++    }
++    return 0;
++}
++
++static int GRAPH_RDLOCK vrd_load_header(BlockDriverState *bs, Error **errp)
++{
++    BDRVVrdState *s = bs->opaque;
++    g_autofree uint8_t *buf = g_malloc0(2 * VRD_HEADER_SLOT);
++    VrdHeader a, b;
++    bool va, vb;
++    int ret;
++
++    ret = bdrv_pread(bs->file, 0, 2 * VRD_HEADER_SLOT, buf, 0);
++    if (ret < 0) {
++        error_setg_errno(errp, -ret, "Could not read the VRD header");
++        return ret;
++    }
++    va = vrd_header_from_le((VrdHeader *)buf, &a);
++    vb = vrd_header_from_le((VrdHeader *)(buf + VRD_HEADER_SLOT), &b);
++    if (!va && !vb) {
++        error_setg(errp, "Not a VRD image, or both of its headers are damaged");
++        return -EINVAL;
++    }
++    s->hdr = (va && (!vb || a.seq >= b.seq)) ? a : b;
++
++    if (s->hdr.version != VRD_VERSION) {
++        error_setg(errp, "Unsupported VRD version %u", s->hdr.version);
++        return -ENOTSUP;
++    }
++    if (s->hdr.cluster_size != VRD_CLUSTER_SIZE || s->hdr.entry_size != VRD_ENTRY_SIZE ||
++        s->hdr.disk_size == 0 || s->hdr.disk_size > VRD_MAX_DISK_SIZE ||
++        s->hdr.disk_size % BDRV_SECTOR_SIZE ||
++        s->hdr.map_entries != DIV_ROUND_UP(s->hdr.disk_size, VRD_CLUSTER_SIZE) ||
++        s->hdr.map_cluster == 0 || s->hdr.snap_count > VRD_MAX_SNAPSHOTS ||
++        (s->hdr.snap_count && s->hdr.snap_table_cluster == 0)) {
++        error_setg(errp, "Invalid VRD header");
++        return -EINVAL;
++    }
++    s->map_clusters = vrd_map_clusters(s->hdr.map_entries);
++    return 0;
++}
++
++static int GRAPH_RDLOCK vrd_load_snapshots(BlockDriverState *bs, Error **errp)
++{
++    BDRVVrdState *s = bs->opaque;
++    uint64_t len = vrd_snap_table_clusters(s->hdr.snap_count) * VRD_CLUSTER_SIZE;
++    g_autofree uint8_t *buf = NULL;
++    VrdSnapTableHeader *th;
++    VrdSnap *le;
++    int ret;
++
++    s->snaps = g_new0(VrdSnap, s->hdr.snap_count + 1);
++    if (!s->hdr.snap_count) {
++        return 0;
++    }
++    buf = g_malloc(len);
++    ret = bdrv_pread(bs->file, s->hdr.snap_table_cluster * VRD_CLUSTER_SIZE, len, buf, 0);
++    if (ret < 0) {
++        error_setg_errno(errp, -ret, "Could not read the snapshot table");
++        return ret;
++    }
++    th = (VrdSnapTableHeader *)buf;
++    le = (VrdSnap *)(buf + sizeof(*th));
++    if (memcmp(th->magic, VRD_SNAP_MAGIC, 4) != 0 || le32_to_cpu(th->count) != s->hdr.snap_count ||
++        le32_to_cpu(th->crc) != crc32c(0xffffffff, (uint8_t *)le, s->hdr.snap_count * sizeof(VrdSnap))) {
++        error_setg(errp, "The VRD snapshot table is damaged");
++        return -EINVAL;
++    }
++    for (uint32_t i = 0; i < s->hdr.snap_count; i++) {
++        vrd_snap_from_le(&le[i], &s->snaps[i]);
++    }
++    return 0;
++}
++
++/*
++ * After a crash. If only QEMU died, everything it wrote is in the host's file cache: nothing to do.
++ * If the host went down, entries newer than the last checkpoint may point at data that never reached the disk:
++ * their CRC tells, and those go back to what they pointed at before. Returns how many entries were reverted.
++ */
++static int64_t GRAPH_RDLOCK vrd_recover(BlockDriverState *bs, int64_t file_len, bool *changed)
++{
++    BDRVVrdState *s = bs->opaque;
++    bool verify = s->hdr.dirty && !vrd_same_boot(s->hdr.host_boot_time);
++    uint64_t file_clusters = file_len / VRD_CLUSTER_SIZE;
++    uint8_t *buf = verify ? qemu_try_blockalign(bs->file->bs, VRD_CLUSTER_SIZE) : NULL;
++    int64_t reverted = 0;
++
++    if (verify && !buf) {
++        return -ENOMEM;
++    }
++    for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
++        VrdEntry *e = &s->map[i];
++        bool bad;
++
++        changed[i] = false;
++        if (!e->cluster) {
++            continue;
++        }
++        bad = e->cluster >= file_clusters;
++        if (!bad && verify && e->epoch > s->hdr.durable_epoch) {
++            int ret = bdrv_pread(bs->file, e->cluster * VRD_CLUSTER_SIZE, VRD_CLUSTER_SIZE, buf, 0);
++            if (ret < 0) {
++                qemu_vfree(buf);
++                return ret;
++            }
++            bad = vrd_cluster_crc(buf) != e->crc;
++        }
++        if (bad) {
++            e->cluster = e->prev < file_clusters ? e->prev : 0;
++            e->prev = 0;
++            e->epoch = 0;
++            e->crc = 0;
++            changed[i] = true;
++            reverted++;
++        }
++    }
++    qemu_vfree(buf);
++    return reverted;
++}
++
++static void vrd_free_state(BDRVVrdState *s)
++{
++    g_free(s->map);
++    g_free(s->snaps);
++    g_free(s->used);
++    g_free(s->snap_ref);
++    s->map = NULL;
++    s->snaps = NULL;
++    s->used = NULL;
++    s->snap_ref = NULL;
++}
++
++static int vrd_open(BlockDriverState *bs, QDict *options, int flags, Error **errp)
++{
++    BDRVVrdState *s = bs->opaque;
++    g_autofree bool *changed = NULL;
++    int64_t file_len, reverted;
++    uint32_t max_epoch = 0;
++    int ret;
++
++    ret = bdrv_open_file_child(NULL, options, "file", bs, errp);
++    if (ret < 0) {
++        return ret;
++    }
++
++    GRAPH_RDLOCK_GUARD_MAINLOOP();
++
++    s->writable = (flags & BDRV_O_RDWR) != 0;
++    qemu_co_mutex_init(&s->alloc_lock);
++    qemu_co_mutex_init(&s->checkpoint_lock);
++
++    ret = vrd_load_header(bs, errp);
++    if (ret < 0) {
++        goto fail;
++    }
++    file_len = bdrv_getlength(bs->file->bs);
++    if (file_len < 0) {
++        ret = file_len;
++        error_setg_errno(errp, -ret, "Could not get the size of the VRD image");
++        goto fail;
++    }
++    ret = vrd_read_map(bs, s->hdr.map_cluster, &s->map);
++    if (ret < 0) {
++        error_setg_errno(errp, -ret, "Could not read the VRD map");
++        goto fail;
++    }
++    ret = vrd_load_snapshots(bs, errp);
++    if (ret < 0) {
++        goto fail;
++    }
++
++    changed = g_new0(bool, s->hdr.map_entries);
++    reverted = vrd_recover(bs, file_len, changed);
++    if (reverted < 0) {
++        ret = reverted;
++        error_setg_errno(errp, -ret, "Could not check the VRD image after a crash");
++        goto fail;
++    }
++    ret = vrd_rebuild(bs, file_len, errp);
++    if (ret < 0) {
++        goto fail;
++    }
++    for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
++        max_epoch = MAX(max_epoch, s->map[i].epoch);
++    }
++    s->cur_epoch = MAX(max_epoch, s->hdr.durable_epoch) + 1;
++
++    if (s->writable) {
++        if (reverted) {
++            warn_report("VRD image was not closed after the host went down; "
++                        "%" PRId64 " cluster(s) written just before were not on the disk and are back "
++                        "to their earlier contents", reverted);
++            for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
++                if (changed[i] && (ret = vrd_write_entry(bs, i, &s->map[i])) < 0) {
++                    error_setg_errno(errp, -ret, "Could not repair the VRD map");
++                    goto fail;
++                }
++            }
++        }
++        /* Everything written so far becomes durable, then the image is marked open. */
++        ret = bdrv_flush(bs->file->bs);
++        if (ret == 0) {
++            s->hdr.durable_epoch = s->cur_epoch - 1;
++            s->hdr.dirty = 1;
++            s->hdr.host_boot_time = vrd_host_boot_time();
++            ret = vrd_write_header(bs);
++        }
++        if (ret == 0) {
++            ret = bdrv_flush(bs->file->bs);
++        }
++        if (ret < 0) {
++            error_setg_errno(errp, -ret, "Could not write the VRD header");
++            goto fail;
++        }
++        vrd_start_timer(bs, bdrv_get_aio_context(bs));
++    }
++
++    bs->total_sectors = s->hdr.disk_size / BDRV_SECTOR_SIZE;
++
++    error_setg(&s->migration_blocker, "The vrd format used by node '%s' does not support live migration",
++               bdrv_get_device_or_node_name(bs));
++    ret = migrate_add_blocker_normal(&s->migration_blocker, errp);
++    if (ret < 0) {
++        goto fail;
++    }
++    return 0;
++
++fail:
++    vrd_stop_timer(bs);
++    vrd_free_state(s);
++    return ret;
++}
++
++static void vrd_close(BlockDriverState *bs)
++{
++    BDRVVrdState *s = bs->opaque;
++
++    vrd_stop_timer(bs);
++    if (s->writable) {
++        GRAPH_RDLOCK_GUARD_MAINLOOP();
++        /* bdrv_close() flushed already; this marks the image closed. */
++        if (bdrv_flush(bs->file->bs) == 0) {
++            s->hdr.durable_epoch = s->cur_epoch;
++            s->hdr.dirty = 0;
++            if (vrd_write_header(bs) == 0) {
++                bdrv_flush(bs->file->bs);
++            }
++        }
++    }
++    vrd_free_state(s);
++    migrate_del_blocker(&s->migration_blocker);
++}
++
++static int vrd_reopen_prepare(BDRVReopenState *state, BlockReopenQueue *queue, Error **errp)
++{
++    BDRVVrdState *s = state->bs->opaque;
++
++    if (!!(state->flags & BDRV_O_RDWR) != s->writable) {
++        error_setg(errp, "A VRD image can't switch between read-only and read-write while open");
++        return -ENOTSUP;
++    }
++    return 0;
++}
++
++/* ---- guest I/O ---- */
++
++static bool vrd_owned(BDRVVrdState *s, const VrdEntry *e)
++{
++    return e->cluster && !test_bit(e->cluster, s->snap_ref);
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++vrd_co_preadv_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                   QEMUIOVector *qiov, size_t qiov_offset, BdrvRequestFlags flags)
++{
++    BDRVVrdState *s = bs->opaque;
++
++    while (bytes > 0) {
++        uint64_t index = offset >> VRD_CLUSTER_BITS;
++        uint64_t in = offset & (VRD_CLUSTER_SIZE - 1);
++        uint64_t n = MIN(bytes, VRD_CLUSTER_SIZE - in);
++        uint64_t cluster = s->map[index].cluster;
++
++        if (!cluster) {
++            qemu_iovec_memset(qiov, qiov_offset, 0, n);
++        } else {
++            int ret = bdrv_co_preadv_part(bs->file, cluster * VRD_CLUSTER_SIZE + in, n,
++                                          qiov, qiov_offset, 0);
++            if (ret < 0) {
++                return ret;
++            }
++        }
++        offset += n;
++        bytes -= n;
++        qiov_offset += n;
++    }
++    return 0;
++}
++
++/*
++ * The first write to an unallocated or shared cluster: a whole new cluster (old contents plus the write),
++ * then its map entry. Both go to the file before the guest hears back; neither waits for a flush.
++ */
++static int coroutine_fn GRAPH_RDLOCK
++vrd_co_alloc_write(BlockDriverState *bs, uint64_t index, uint64_t in, uint64_t n,
++                   QEMUIOVector *qiov, size_t qiov_offset)
++{
++    BDRVVrdState *s = bs->opaque;
++    VrdEntry old, e;
++    uint8_t *buf;
++    uint64_t cluster;
++    int ret;
++
++    qemu_co_mutex_lock(&s->alloc_lock);
++    old = s->map[index];
++    if (vrd_owned(s, &old)) {
++        /* Allocated by a request that held the lock before us. */
++        qemu_co_mutex_unlock(&s->alloc_lock);
++        ret = bdrv_co_pwritev_part(bs->file, old.cluster * VRD_CLUSTER_SIZE + in, n, qiov, qiov_offset, 0);
++        s->dirty_writes = true;
++        return ret;
++    }
++
++    buf = qemu_try_blockalign(bs->file->bs, VRD_CLUSTER_SIZE);
++    if (!buf) {
++        qemu_co_mutex_unlock(&s->alloc_lock);
++        return -ENOMEM;
++    }
++    if (old.cluster) {
++        ret = bdrv_co_pread(bs->file, old.cluster * VRD_CLUSTER_SIZE, VRD_CLUSTER_SIZE, buf, 0);
++        if (ret < 0) {
++            goto out;
++        }
++    } else {
++        memset(buf, 0, VRD_CLUSTER_SIZE);
++    }
++    qemu_iovec_to_buf(qiov, qiov_offset, buf + in, n);
++
++    cluster = vrd_alloc_cluster(s);
++    ret = bdrv_co_pwrite(bs->file, cluster * VRD_CLUSTER_SIZE, VRD_CLUSTER_SIZE, buf, 0);
++    if (ret == 0) {
++        e = (VrdEntry) {
++            .cluster = cluster,
++            .prev = old.cluster,
++            .epoch = s->cur_epoch,
++            .crc = vrd_cluster_crc(buf),
++        };
++        ret = vrd_write_entry(bs, index, &e);
++    }
++    if (ret < 0) {
++        clear_bit(cluster, s->used);
++        goto out;
++    }
++    s->map[index] = e;
++    s->dirty_writes = true;
++
++out:
++    qemu_co_mutex_unlock(&s->alloc_lock);
++    qemu_vfree(buf);
++    return ret;
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++vrd_co_pwritev_part(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                    QEMUIOVector *qiov, size_t qiov_offset, BdrvRequestFlags flags)
++{
++    BDRVVrdState *s = bs->opaque;
++
++    while (bytes > 0) {
++        uint64_t index = offset >> VRD_CLUSTER_BITS;
++        uint64_t in = offset & (VRD_CLUSTER_SIZE - 1);
++        uint64_t n = MIN(bytes, VRD_CLUSTER_SIZE - in);
++        int ret;
++
++        if (vrd_owned(s, &s->map[index])) {
++            ret = bdrv_co_pwritev_part(bs->file, s->map[index].cluster * VRD_CLUSTER_SIZE + in, n,
++                                       qiov, qiov_offset, 0);
++            s->dirty_writes = true;
++        } else {
++            ret = vrd_co_alloc_write(bs, index, in, n, qiov, qiov_offset);
++        }
++        if (ret < 0) {
++            return ret;
++        }
++        offset += n;
++        bytes -= n;
++        qiov_offset += n;
++    }
++    return 0;
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++vrd_co_block_status(BlockDriverState *bs, unsigned int mode, int64_t offset, int64_t bytes,
++                    int64_t *pnum, int64_t *map, BlockDriverState **file)
++{
++    BDRVVrdState *s = bs->opaque;
++    uint64_t index = offset >> VRD_CLUSTER_BITS;
++    uint64_t in = offset & (VRD_CLUSTER_SIZE - 1);
++    uint64_t cluster = s->map[index].cluster;
++
++    *pnum = MIN(bytes, VRD_CLUSTER_SIZE - in);
++    if (!cluster) {
++        return BDRV_BLOCK_ZERO;
++    }
++    *map = cluster * VRD_CLUSTER_SIZE + in;
++    *file = bs->file->bs;
++    return BDRV_BLOCK_DATA | BDRV_BLOCK_OFFSET_VALID;
++}
++
++static int GRAPH_RDLOCK vrd_has_zero_init(BlockDriverState *bs)
++{
++    return 1;
++}
++
++static int coroutine_fn GRAPH_RDLOCK vrd_co_get_info(BlockDriverState *bs, BlockDriverInfo *bdi)
++{
++    bdi->cluster_size = VRD_CLUSTER_SIZE;
++    return 0;
++}
++
++/*
++ * qemu-img check. Opening the image already did the crash recovery, and free clusters are found by
++ * scanning the maps, so nothing can leak: free holes are reused by the next allocations. What is left
++ * to report is an entry that points past the end of the file or into the metadata.
++ */
++static int coroutine_fn GRAPH_RDLOCK
++vrd_co_check(BlockDriverState *bs, BdrvCheckResult *res, BdrvCheckMode fix)
++{
++    BDRVVrdState *s = bs->opaque;
++    int64_t file_len = bdrv_co_getlength(bs->file->bs);
++    uint64_t allocated = 0;
++
++    if (file_len < 0) {
++        return file_len;
++    }
++    for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
++        uint64_t c = s->map[i].cluster;
++
++        if (c) {
++            allocated++;
++            if ((int64_t)(c + 1) * VRD_CLUSTER_SIZE > file_len ||
++                (c >= s->hdr.map_cluster && c < s->hdr.map_cluster + s->map_clusters)) {
++                res->corruptions++;
++            }
++        }
++    }
++    res->bfi.total_clusters = s->hdr.map_entries;
++    res->bfi.allocated_clusters = allocated;
++    if (fix & BDRV_FIX_LEAKS) {
++        vrd_trim_tail(bs);
++    }
++    res->image_end_offset = s->file_end * VRD_CLUSTER_SIZE;
++    return 0;
++}
++
++/* ---- snapshots (offline: QEMU is not running the guest) ---- */
++
++static int vrd_find_snapshot(BDRVVrdState *s, const char *id, const char *name)
++{
++    for (uint32_t i = 0; i < s->hdr.snap_count; i++) {
++        char id_str[16];
++
++        snprintf(id_str, sizeof(id_str), "%u", s->snaps[i].id);
++        if ((!id || !strcmp(id_str, id)) && (!name || !strcmp(s->snaps[i].name, name)) && (id || name)) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++/*
++ * Writes the snapshot table to new clusters and switches the header to it (and to map_cluster as the
++ * current map), with flushes in between so a crash leaves either the old state or the new one.
++ */
++static int GRAPH_RDLOCK vrd_commit(BlockDriverState *bs, VrdSnap *snaps, uint32_t count, uint64_t map_cluster)
++{
++    BDRVVrdState *s = bs->opaque;
++    uint64_t table_cluster = 0;
++    int64_t file_len;
++    int ret;
++
++    if (count) {
++        uint64_t len = vrd_snap_table_clusters(count) * VRD_CLUSTER_SIZE;
++        g_autofree uint8_t *buf = g_malloc0(len);
++        VrdSnapTableHeader *th = (VrdSnapTableHeader *)buf;
++        VrdSnap *le = (VrdSnap *)(buf + sizeof(*th));
++
++        for (uint32_t i = 0; i < count; i++) {
++            vrd_snap_to_le(&snaps[i], &le[i]);
++        }
++        memcpy(th->magic, VRD_SNAP_MAGIC, 4);
++        th->count = cpu_to_le32(count);
++        th->crc = cpu_to_le32(crc32c(0xffffffff, (uint8_t *)le, count * sizeof(VrdSnap)));
++        table_cluster = vrd_alloc_run(s, vrd_snap_table_clusters(count));
++        ret = bdrv_pwrite(bs->file, table_cluster * VRD_CLUSTER_SIZE, len, buf, 0);
++        if (ret < 0) {
++            return ret;
++        }
++    }
++    ret = bdrv_flush(bs->file->bs);
++    if (ret < 0) {
++        return ret;
++    }
++    s->hdr.snap_table_cluster = table_cluster;
++    s->hdr.snap_count = count;
++    s->hdr.map_cluster = map_cluster;
++    s->hdr.durable_epoch = s->cur_epoch;
++    ret = vrd_write_header(bs);
++    if (ret == 0) {
++        ret = bdrv_flush(bs->file->bs);
++    }
++    if (ret < 0) {
++        return ret;
++    }
++
++    g_free(s->snaps);
++    s->snaps = snaps;
++    file_len = bdrv_getlength(bs->file->bs);
++    ret = vrd_rebuild(bs, MAX(file_len, 0), NULL);
++    if (ret == 0) {
++        vrd_trim_tail(bs);
++    }
++    return ret;
++}
++
++/* Writes map (CPU order) to new clusters, every entry durable. Returns the first cluster. */
++static int64_t GRAPH_RDLOCK vrd_write_map_copy(BlockDriverState *bs, VrdEntry *map)
++{
++    BDRVVrdState *s = bs->opaque;
++    uint64_t n = s->hdr.map_entries;
++    g_autofree VrdEntry *le = g_try_new0(VrdEntry, n);
++    uint64_t first;
++    int ret;
++
++    if (!le) {
++        return -ENOMEM;
++    }
++    for (uint64_t i = 0; i < n; i++) {
++        VrdEntry e = { .cluster = map[i].cluster };
++        vrd_entry_to_le(&e, &le[i]);
++    }
++    first = vrd_alloc_run(s, s->map_clusters);
++    ret = bdrv_pwrite(bs->file, first * VRD_CLUSTER_SIZE, n * VRD_ENTRY_SIZE, le, 0);
++    return ret < 0 ? ret : (int64_t)first;
++}
++
++static int GRAPH_RDLOCK vrd_snapshot_create(BlockDriverState *bs, QEMUSnapshotInfo *sn_info)
++{
++    BDRVVrdState *s = bs->opaque;
++    uint32_t id = 0;
++    VrdSnap *snaps;
++    int64_t map_cluster;
++    int ret;
++
++    if (!s->writable) {
++        return -EACCES;
++    }
++    if (sn_info->vm_state_size) {
++        return -ENOTSUP;        /* disk-only snapshots */
++    }
++    if (s->hdr.snap_count >= VRD_MAX_SNAPSHOTS) {
++        return -EFBIG;
++    }
++    if (strlen(sn_info->name) >= VRD_SNAP_NAME_LEN) {
++        return -ENAMETOOLONG;
++    }
++    for (uint32_t i = 0; i < s->hdr.snap_count; i++) {
++        id = MAX(id, s->snaps[i].id);
++    }
++    id++;
++
++    ret = bdrv_flush(bs->file->bs);
++    if (ret < 0) {
++        return ret;
++    }
++    map_cluster = vrd_write_map_copy(bs, s->map);
++    if (map_cluster < 0) {
++        return map_cluster;
++    }
++
++    snaps = g_new0(VrdSnap, s->hdr.snap_count + 2);
++    memcpy(snaps, s->snaps, s->hdr.snap_count * sizeof(VrdSnap));
++    snaps[s->hdr.snap_count] = (VrdSnap) {
++        .id = id,
++        .map_cluster = map_cluster,
++        .date_sec = sn_info->date_sec,
++        .date_nsec = sn_info->date_nsec,
++        .vm_clock_nsec = sn_info->vm_clock_nsec,
++    };
++    pstrcpy(snaps[s->hdr.snap_count].name, VRD_SNAP_NAME_LEN, sn_info->name);
++
++    ret = vrd_commit(bs, snaps, s->hdr.snap_count + 1, s->hdr.map_cluster);
++    if (ret < 0) {
++        g_free(snaps);
++        return ret;
++    }
++    snprintf(sn_info->id_str, sizeof(sn_info->id_str), "%u", id);
++    return 0;
++}
++
++static int vrd_snapshot_goto(BlockDriverState *bs, const char *snapshot_id)
++{
++    BDRVVrdState *s = bs->opaque;
++    VrdEntry *map = NULL, *old_map;
++    VrdSnap *snaps;
++    int64_t map_cluster;
++    int idx, ret;
++
++    GRAPH_RDLOCK_GUARD_MAINLOOP();
++
++    if (!s->writable) {
++        return -EACCES;
++    }
++    idx = vrd_find_snapshot(s, snapshot_id, NULL);
++    if (idx < 0) {
++        idx = vrd_find_snapshot(s, NULL, snapshot_id);
++    }
++    if (idx < 0) {
++        return -ENOENT;
++    }
++    ret = vrd_read_map(bs, s->snaps[idx].map_cluster, &map);
++    if (ret < 0) {
++        return ret;
++    }
++    map_cluster = vrd_write_map_copy(bs, map);
++    if (map_cluster < 0) {
++        g_free(map);
++        return map_cluster;
++    }
++    for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
++        map[i] = (VrdEntry) { .cluster = map[i].cluster };
++    }
++
++    snaps = g_memdup2(s->snaps, (s->hdr.snap_count + 1) * sizeof(VrdSnap));
++    old_map = s->map;
++    s->map = map;
++    ret = vrd_commit(bs, snaps, s->hdr.snap_count, map_cluster);
++    if (ret < 0) {
++        /* The header still names the old map. */
++        s->map = old_map;
++        g_free(map);
++        g_free(snaps);
++        return ret;
++    }
++    g_free(old_map);
++    return 0;
++}
++
++static int GRAPH_RDLOCK vrd_snapshot_delete(BlockDriverState *bs, const char *snapshot_id,
++                                            const char *name, Error **errp)
++{
++    BDRVVrdState *s = bs->opaque;
++    VrdSnap *snaps;
++    int idx, ret;
++
++    if (!s->writable) {
++        error_setg(errp, "The VRD image is read-only");
++        return -EACCES;
++    }
++    idx = vrd_find_snapshot(s, snapshot_id, name);
++    if (idx < 0) {
++        error_setg(errp, "Can't find the snapshot");
++        return -ENOENT;
++    }
++    snaps = g_new0(VrdSnap, s->hdr.snap_count + 1);
++    memcpy(snaps, s->snaps, idx * sizeof(VrdSnap));
++    memcpy(snaps + idx, s->snaps + idx + 1, (s->hdr.snap_count - idx - 1) * sizeof(VrdSnap));
++    ret = vrd_commit(bs, snaps, s->hdr.snap_count - 1, s->hdr.map_cluster);
++    if (ret < 0) {
++        g_free(snaps);
++        error_setg_errno(errp, -ret, "Could not delete the snapshot");
++    }
++    return ret;
++}
++
++static int GRAPH_RDLOCK vrd_snapshot_list(BlockDriverState *bs, QEMUSnapshotInfo **psn_tab)
++{
++    BDRVVrdState *s = bs->opaque;
++    QEMUSnapshotInfo *tab = g_new0(QEMUSnapshotInfo, s->hdr.snap_count);
++
++    for (uint32_t i = 0; i < s->hdr.snap_count; i++) {
++        snprintf(tab[i].id_str, sizeof(tab[i].id_str), "%u", s->snaps[i].id);
++        pstrcpy(tab[i].name, sizeof(tab[i].name), s->snaps[i].name);
++        tab[i].date_sec = s->snaps[i].date_sec;
++        tab[i].date_nsec = s->snaps[i].date_nsec;
++        tab[i].vm_clock_nsec = s->snaps[i].vm_clock_nsec;
++        tab[i].vm_state_size = 0;
++        tab[i].icount = -1ULL;
++    }
++    *psn_tab = tab;
++    return s->hdr.snap_count;
++}
++
++/* ---- create ---- */
++
++static int coroutine_fn GRAPH_UNLOCKED
++vrd_co_create_opts(BlockDriver *drv, const char *filename, QemuOpts *opts, Error **errp)
++{
++    uint64_t size = ROUND_UP(qemu_opt_get_size_del(opts, BLOCK_OPT_SIZE, 0), BDRV_SECTOR_SIZE);
++    uint64_t entries, map_clusters;
++    g_autofree uint8_t *buf = NULL;
++    BlockBackend *blk;
++    VrdHeader h;
++    int ret;
++
++    if (size == 0 || size > VRD_MAX_DISK_SIZE) {
++        error_setg(errp, "A VRD image must be larger than 0 and at most 2 TiB");
++        return -EINVAL;
++    }
++    ret = bdrv_co_create_file(filename, opts, true, errp);
++    if (ret < 0) {
++        return ret;
++    }
++    blk = blk_co_new_open(filename, NULL, NULL, BDRV_O_RDWR | BDRV_O_RESIZE | BDRV_O_PROTOCOL, errp);
++    if (!blk) {
++        return -EIO;
++    }
++    blk_set_allow_write_beyond_eof(blk, true);
++
++    entries = DIV_ROUND_UP(size, VRD_CLUSTER_SIZE);
++    map_clusters = vrd_map_clusters(entries);
++    memset(&h, 0, sizeof(h));
++    memcpy(h.magic, VRD_MAGIC, 4);
++    h.version = VRD_VERSION;
++    h.seq = 1;
++    h.disk_size = size;
++    h.cluster_size = VRD_CLUSTER_SIZE;
++    h.entry_size = VRD_ENTRY_SIZE;
++    h.map_cluster = 1;
++    h.map_entries = entries;
++
++    /* Both slots hold the same header; the map (all zeros: unallocated) comes from extending the file. */
++    buf = g_malloc0(2 * VRD_HEADER_SLOT);
++    vrd_header_to_le(&h, (VrdHeader *)buf);
++    memcpy(buf + VRD_HEADER_SLOT, buf, VRD_HEADER_SLOT);
++    ret = blk_co_pwrite(blk, 0, 2 * VRD_HEADER_SLOT, buf, 0);
++    if (ret == 0) {
++        ret = blk_co_truncate(blk, (int64_t)(1 + map_clusters) * VRD_CLUSTER_SIZE, false,
++                              PREALLOC_MODE_OFF, 0, errp);
++    } else {
++        error_setg_errno(errp, -ret, "Could not write the VRD header");
++    }
++    if (ret == 0) {
++        ret = blk_co_flush(blk);
++    }
++    blk_co_unref(blk);
++    return ret;
++}
++
++static QemuOptsList vrd_create_opts = {
++    .name = "vrd-create-opts",
++    .head = QTAILQ_HEAD_INITIALIZER(vrd_create_opts.head),
++    .desc = {
++        {
++            .name = BLOCK_OPT_SIZE,
++            .type = QEMU_OPT_SIZE,
++            .help = "Virtual disk size"
++        },
++        { /* end of list */ }
++    }
++};
++
++static BlockDriver bdrv_vrd = {
++    .format_name                = "vrd",
++    .instance_size              = sizeof(BDRVVrdState),
++    .bdrv_probe                 = vrd_probe,
++    .bdrv_open                  = vrd_open,
++    .bdrv_close                 = vrd_close,
++    .bdrv_reopen_prepare        = vrd_reopen_prepare,
++    .bdrv_child_perm            = bdrv_default_perms,
++    .bdrv_co_create_opts        = vrd_co_create_opts,
++    .bdrv_has_zero_init         = vrd_has_zero_init,
++    .bdrv_co_block_status       = vrd_co_block_status,
++
++    .bdrv_co_preadv_part        = vrd_co_preadv_part,
++    .bdrv_co_pwritev_part       = vrd_co_pwritev_part,
++    .bdrv_co_flush_to_os        = vrd_co_flush_to_os,
++
++    .bdrv_snapshot_create       = vrd_snapshot_create,
++    .bdrv_snapshot_goto         = vrd_snapshot_goto,
++    .bdrv_snapshot_delete       = vrd_snapshot_delete,
++    .bdrv_snapshot_list         = vrd_snapshot_list,
++
++    .bdrv_co_get_info           = vrd_co_get_info,
++    .bdrv_co_check              = vrd_co_check,
++    .bdrv_detach_aio_context    = vrd_detach_aio_context,
++    .bdrv_attach_aio_context    = vrd_attach_aio_context,
++
++    .is_format                  = true,
++    .create_opts                = &vrd_create_opts,
++};
++
++static void bdrv_vrd_init(void)
++{
++    bdrv_register(&bdrv_vrd);
++}
++
++block_init(bdrv_vrd_init);

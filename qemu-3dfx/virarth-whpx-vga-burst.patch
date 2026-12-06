@@ -1,0 +1,864 @@
+Virarth: VGA burst for WHPX. Windows 2000's boot logo (bootvid.dll) draws 16-colour planar VGA one byte per
+instruction, and every byte was a VM exit: the boot sat on the logo for minutes. After an exit on VGA memory
+(A0000-BFFFF) or a VGA port (3C0-3DF) in 32-bit kernel code, the following instructions run in QEMU's x86
+emulator while they keep touching VGA. Jumps, calls, ret, push/pop, lea, shr/sar, imul, setcc, cmov and neg
+are added here (QEMU's own exec_neg writes its result to the wrong operand: Windows 2000 stopped with 0x50);
+opcodes QEMU's decoder doesn't know end the burst before decoding (the decoder aborts QEMU on them).
+Address translations, segments and fetched bytes are cached for one exit; the BQL is held for the burst.
+VIRARTH_NOBURST=1 turns it off, VIRARTH_VBSTAT=1 prints what bursts and exits did once a second.
+Logo boot of a Windows 2000 copy: >300 s -> 38 s (36 s without the logo).
+A burst leaves the interrupt controllers (0xfec00000 and up) to the hardware (Windows NT 4.0 stopped with
+0x0A in vga.dll with kernel-irqchip=on: a TPR write never reached Hyper-V's APIC), does I/O on the VGA ports
+only, and doesn't start while an interrupt is pending or in an interrupt shadow.
+Apply after virarth-whpx-string-io.patch.
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -990,6 +990,129 @@
+     x86_update_hflags(env);
+ }
+ 
++/*
++ * Virarth: VGA burst. Windows 2000's boot logo (bootvid.dll) draws in 16-colour planar VGA one byte per
++ * instruction ("mov [edi],cl / inc edi / ... / jnz"), and under WHPX every byte is a VM exit of 20-30 us: the boot
++ * sat on the logo for minutes. After a VGA memory exit, the following instructions are run here by QEMU's x86
++ * emulator for as long as they keep touching VGA, so a loop costs one exit instead of one per byte.
++ * The emulator lacks jumps, calls, the stack and a few more (vb_exec_extra); those are done here, so a burst follows the
++ * drawing code through its per-pixel calls. A burst ends after 48 instructions that touch neither VGA memory nor an
++ * I/O port, at an instruction it can't run, or when an interrupt is due. Guest address translations and segment
++ * registers are cached for the length of one exit (the code running in a burst is not expected to edit its own page
++ * tables). VIRARTH_VBSTAT=1 prints once a second what the bursts and exits did (stderr).
++ * Only 32-bit protected-mode kernel code (CPL 0, not V86, not long mode). VIRARTH_NOBURST=1 turns it off.
++ */
++#define VB_TLB 16
++/*
++ * A burst leaves the IOAPIC, the local APIC and the HPET (0xfec00000 and up) to the hardware. With
++ * kernel-irqchip=on the local APIC is inside Hyper-V, so a TPR write done here never reached it (Windows NT 4.0's
++ * HAL changes the IRQL through the TPR: STOP 0x0A in vga.dll); with it off, QEMU's TPR access report (kvmvapic)
++ * needs the EIP of the instruction that made the access.
++ */
++#define VB_NO_GPA 0xfec00000ULL
++static __thread struct {
++    bool active;                /* caches valid: inside one MMIO exit */
++    bool touched;               /* the current instruction reached VGA memory or an I/O port */
++    bool looping;               /* in whpx_vga_burst's loop: the interrupt controllers are off limits */
++    int tlb_n;
++    uint64_t tlb_gva[VB_TLB], tlb_gpa[VB_TLB];
++    bool tlb_w[VB_TLB];
++    bool seg_ok[6];
++    WHV_X64_SEGMENT_REGISTER seg[6];
++} vb;
++static int vb_enabled = -1;
++
++/* VIRARTH_VBSTAT=1: once a second, what the bursts did and why they stopped (stderr) */
++enum { VBS_IDLE, VBS_MAX, VBS_IRQ, VBS_FETCH, VBS_LOCK, VBS_REP, VBS_EXC, VBS_UNSUP, VBS_N };
++static int vbs_on = -1;
++static struct {
++    int64_t t0;
++    long bursts, insns, us, stop[VBS_N];
++    long run_us, mmio, io, halt, other;
++    long port[0x10000];
++    long op[600];        /* unsupported, by first opcode byte (0x0f xx at 256 + xx, groups at 512 + g*8 + reg) */
++} vbs;
++
++static void vbs_stop(int why, struct x86_decode *d)
++{
++    if (vbs_on <= 0) {
++        return;
++    }
++    vbs.stop[why]++;
++    if (why == VBS_UNSUP && d) {
++        static const uint8_t grp[] = { 0xc0, 0xc1, 0xd0, 0xd1, 0xd2, 0xd3, 0xf6, 0xf7, 0xfe, 0xff };
++        int o = d->opcode[0] == 0x0f && d->opcode_len > 1 ? 256 + d->opcode[1] : d->opcode[0], g;
++
++        for (g = 0; g < 10; g++) {
++            if (d->opcode[0] == grp[g] && d->opcode_len == 1) {
++                o = 512 + g * 8 + d->modrm.reg;
++            }
++        }
++        vbs.op[o]++;
++    }
++}
++
++static void vbs_tick(void)
++{
++    int64_t now;
++    static const uint8_t grp[] = { 0xc0, 0xc1, 0xd0, 0xd1, 0xd2, 0xd3, 0xf6, 0xf7, 0xfe, 0xff };
++    int i, j, best[6] = { -1, -1, -1, -1, -1, -1 };
++
++    if (vbs_on < 0) {
++        vbs_on = getenv("VIRARTH_VBSTAT") != NULL;
++    }
++    if (!vbs_on) {
++        return;
++    }
++    now = g_get_monotonic_time();
++    if (!vbs.t0) {
++        vbs.t0 = now;
++    }
++    if (now - vbs.t0 < 1000000) {
++        return;
++    }
++    for (i = 0; i < 592; i++) {
++        for (j = 0; j < 6; j++) {
++            if (vbs.op[i] && (best[j] < 0 || vbs.op[i] > vbs.op[best[j]])) {
++                memmove(best + j + 1, best + j, (5 - j) * sizeof(int));
++                best[j] = i;
++                break;
++            }
++        }
++    }
++    fprintf(stderr, "vbs bursts=%ld insns=%ld us=%ld idle=%ld max=%ld irq=%ld fetch=%ld lock=%ld rep=%ld exc=%ld unsup=%ld:",
++            vbs.bursts, vbs.insns, vbs.us, vbs.stop[VBS_IDLE], vbs.stop[VBS_MAX], vbs.stop[VBS_IRQ], vbs.stop[VBS_FETCH],
++            vbs.stop[VBS_LOCK], vbs.stop[VBS_REP], vbs.stop[VBS_EXC], vbs.stop[VBS_UNSUP]);
++    for (j = 0; j < 6 && best[j] >= 0; j++) {
++        if (best[j] >= 512) {
++            fprintf(stderr, " %02x/%d=%ld", grp[(best[j] - 512) / 8], (best[j] - 512) % 8, vbs.op[best[j]]);
++        } else {
++            fprintf(stderr, " %s%02x=%ld", best[j] >= 256 ? "0f" : "", best[j] & 0xff, vbs.op[best[j]]);
++        }
++    }
++    fprintf(stderr, " | run_us=%ld mmio=%ld io=%ld halt=%ld other=%ld", vbs.run_us, vbs.mmio, vbs.io, vbs.halt,
++            vbs.other);
++    for (j = 0; j < 3; j++) {
++        int bp = -1;
++
++        for (i = 0; i < 0x10000; i++) {
++            if (vbs.port[i] && (bp < 0 || vbs.port[i] > vbs.port[bp])) {
++                bp = i;
++            }
++        }
++        if (bp < 0) {
++            break;
++        }
++        fprintf(stderr, " p%x=%ld", bp, vbs.port[bp]);
++        vbs.port[bp] = 0;
++    }
++    fprintf(stderr, "\n");
++    memset(&vbs, 0, sizeof(vbs));
++    vbs.t0 = now;
++}
++
++static void whpx_vga_burst(CPUState *cpu);
++
+ static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t insn_len)
+ {
+     X86CPU *x86_cpu = X86_CPU(cpu);
+@@ -1026,17 +1149,43 @@
+     return 0;
+ }
+ 
+-static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
++static bool vb_eligible(WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+ {
+-    WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
+-    int ret;
++    WHV_VP_EXIT_CONTEXT *vp = &exit_ctx->VpContext;
+ 
+-    ret = emulate_instruction(cpu, ctx->InstructionBytes, ctx->InstructionByteCount);
+-    if (ret < 0) {
+-        error_report("failed to emulate mmio");
+-        return -1;
++    if (vb_enabled < 0) {
++        vb_enabled = !getenv("VIRARTH_NOBURST");
++    }
++    return vb_enabled && !vp->ExecutionState.InterruptionPending && !vp->ExecutionState.InterruptShadow &&
++           vp->ExecutionState.Cr0Pe && !vp->ExecutionState.EferLma &&
++           vp->ExecutionState.Cpl == 0 && vp->Cs.Default && !(vp->Rflags & 0x20000);
++}
++
++/* Emulate the exiting instruction, then (vga) carry on in a burst. Registers are read and written back once. */
++static void whpx_emulate_and_burst(CPUState *cpu, const uint8_t *bytes, int len, bool vga)
++{
++    CPUX86State *env = &X86_CPU(cpu)->env;
++    struct x86_decode decode = { 0 };
++    x86_insn_stream stream = { .bytes = bytes, .len = len };
++
++    memset(&vb, 0, sizeof(vb));
++    vb.active = true;
++    whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
++    decode_instruction_stream(env, &decode, &stream);
++    exec_instruction(env, &decode);
++    if (vga && !env->exception_injected) {
++        whpx_vga_burst(cpu);
+     }
++    whpx_set_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
++    vb.active = false;
++}
+ 
++static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
++{
++    WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
++
++    whpx_emulate_and_burst(cpu, ctx->InstructionBytes, ctx->InstructionByteCount,
++                           ctx->Gpa >= 0xa0000 && ctx->Gpa < 0xc0000 && vb_eligible(exit_ctx));
+     return 0;
+ }
+ 
+@@ -1110,6 +1259,7 @@
+     int i;
+     uint8_t *ptr = buffer;
+ 
++    vb.touched = true;
+     for (i = 0; i < count; i++) {
+         address_space_rw(&address_space_io, port, MEMTXATTRS_UNSPECIFIED,
+                          ptr, size,
+@@ -1280,6 +1430,29 @@
+     CPUX86State *env = &x86_cpu->env;
+     int ret;
+ 
++    /* VGA register writes come between the VGA memory writes of a drawing loop: burst from here too */
++    if (!ctx->AccessInfo.StringOp && ctx->PortNumber >= 0x3c0 && ctx->PortNumber <= 0x3df && !cpu->vcpu_dirty &&
++        vb_eligible(exit_ctx)) {
++        /* (no instruction bytes for non-string I/O exits: do the access from the exit information) */
++        uint64_t val = 0;
++
++        memset(&vb, 0, sizeof(vb));
++        vb.active = true;
++        whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
++        if (ctx->AccessInfo.IsWrite) {
++            val = ctx->Rax;
++            handle_io(cpu, ctx->PortNumber, &val, 1, ctx->AccessInfo.AccessSize, 1);
++        } else {
++            handle_io(cpu, ctx->PortNumber, &val, 0, ctx->AccessInfo.AccessSize, 1);
++            write_reg(env, R_EAX, val, ctx->AccessInfo.AccessSize);
++        }
++        env->eip = exit_ctx->VpContext.Rip + exit_ctx->VpContext.InstructionLength;
++        whpx_vga_burst(cpu);
++        whpx_set_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
++        vb.active = false;
++        return 0;
++    }
++
+     if (!ctx->AccessInfo.StringOp && !ctx->AccessInfo.IsWrite) {
+         uint64_t val = 0;
+         WHV_REGISTER_VALUE reg;
+@@ -1370,6 +1543,23 @@
+         *reg = vcpu->exit_ctx.VpContext.Cs;
+         return;
+     }
++    if (vb.active && seg < 6 && vb.seg_ok[seg]) {
++        *reg = vb.seg[seg];
++        return;
++    }
++    if (vb.active && seg < 6) {
++        /* the exit context holds DS/ES only for string I/O */
++        if (vcpu->exit_ctx.ExitReason == WHvRunVpExitReasonX64IoPortAccess &&
++            vcpu->exit_ctx.IoPortAccess.AccessInfo.StringOp && (seg == R_DS || seg == R_ES)) {
++            vb.seg[seg] = seg == R_DS ? vcpu->exit_ctx.IoPortAccess.Ds : vcpu->exit_ctx.IoPortAccess.Es;
++        } else {
++            whpx_get_reg(cpu, reg_name, &val);
++            vb.seg[seg] = val.Segment;
++        }
++        vb.seg_ok[seg] = true;
++        *reg = vb.seg[seg];
++        return;
++    }
+     if (vcpu->exit_ctx.ExitReason == WHvRunVpExitReasonX64IoPortAccess) {
+         if (seg == R_DS) {
+             *reg = vcpu->exit_ctx.IoPortAccess.Ds;
+@@ -1493,6 +1683,23 @@
+     WHV_TRANSLATE_GVA_RESULT res;
+     WHV_GUEST_PHYSICAL_ADDRESS out;
+     HRESULT hr;
++    bool want_w = flags & MMU_TRANSLATE_VALIDATE_WRITE;
++    int i;
++
++    if (vb.active) {
++        for (i = 0; i < vb.tlb_n; i++) {
++            if (vb.tlb_gva[i] == (gva & ~0xfffULL) && (vb.tlb_w[i] || !want_w)) {
++                *gpa = vb.tlb_gpa[i] | (gva & 0xfff);
++                if (vb.looping && *gpa >= VB_NO_GPA) {
++                    return MMU_TRANSLATE_GPA_UNMAPPED;
++                }
++                if (*gpa >= 0xa0000 && *gpa < 0xc0000) {
++                    vb.touched = true;
++                }
++                return MMU_TRANSLATE_SUCCESS;
++            }
++        }
++    }
+ 
+     f |= (flags & MMU_TRANSLATE_VALIDATE_WRITE) ? WHvTranslateGvaFlagValidateWrite : WHvTranslateGvaFlagValidateRead;
+     if (flags & MMU_TRANSLATE_VALIDATE_EXECUTE) {
+@@ -1509,6 +1716,26 @@
+     switch (res.ResultCode) {
+     case WHvTranslateGvaResultSuccess:
+         *gpa = out;
++        if (vb.looping && out >= VB_NO_GPA) {
++            return MMU_TRANSLATE_GPA_UNMAPPED;
++        }
++        if (vb.active) {
++            int slot = -1;
++            for (i = 0; i < vb.tlb_n; i++) {
++                if (vb.tlb_gva[i] == (gva & ~0xfffULL)) {
++                    slot = i;
++                }
++            }
++            if (slot < 0) {
++                slot = vb.tlb_n < VB_TLB ? vb.tlb_n++ : (int)((gva >> 12) % VB_TLB);
++            }
++            vb.tlb_gva[slot] = gva & ~0xfffULL;
++            vb.tlb_gpa[slot] = out & ~0xfffULL;
++            vb.tlb_w[slot] = want_w;
++            if (out >= 0xa0000 && out < 0xc0000) {
++                vb.touched = true;
++            }
++        }
+         return MMU_TRANSLATE_SUCCESS;
+     case WHvTranslateGvaResultPageNotPresent:
+         return MMU_TRANSLATE_PAGE_NOT_MAPPED;
+@@ -1537,6 +1764,520 @@
+     .simulate_wrmsr = whpx_simulate_wrmsr
+ };
+ 
++static bool vb_cond(CPUX86State *env, int cc)
++{
++    target_ulong f = env->eflags;
++    bool r;
++
++    switch (cc >> 1) {
++    case 0: r = f & CC_O; break;                                    /* jo */
++    case 1: r = f & CC_C; break;                                    /* jb */
++    case 2: r = f & CC_Z; break;                                    /* je */
++    case 3: r = (f & CC_C) || (f & CC_Z); break;                    /* jbe */
++    case 4: r = f & CC_S; break;                                    /* js */
++    case 5: r = f & CC_P; break;                                    /* jp */
++    case 6: r = !(f & CC_S) != !(f & CC_O); break;                  /* jl */
++    default: r = (f & CC_Z) || (!(f & CC_S) != !(f & CC_O)); break; /* jle */
++    }
++    return (cc & 1) ? !r : r;
++}
++
++/*
++ * Instructions QEMU's emulator has no handler for, done here so a burst can follow the drawing code through its
++ * calls (bootvid sets one pixel per call). The stack must be flat 32-bit (SS base 0, 4 GB, B=1): the kernel's.
++ * vb_exec_extra returns false on a fault (the caller undoes the instruction and leaves it to the hardware).
++ */
++static int vb_ss_flat(CPUState *cpu)
++{
++    struct x86_segment_descriptor desc;
++
++    read_segment_descriptor(cpu, &desc, R_SS);
++    return x86_segment_base(&desc) == 0 && x86_segment_limit(&desc) == 0xffffffff && desc.db && desc.p;
++}
++
++static bool vb_read_op(CPUX86State *env, struct x86_decode *d, struct x86_decode_op *op, int size,
++                       target_ulong *val)
++{
++    switch (op->type) {
++    case X86_VAR_IMMEDIATE:
++        *val = op->val;
++        return true;
++    case X86_VAR_REG:
++        *val = read_val_from_reg(op->regptr, size);
++        return true;
++    case X86_VAR_RM:
++        calc_modrm_operand(env, d, op);
++        return !read_val_ext(env, op, size, val);
++    default:
++        return false;
++    }
++}
++
++static bool vb_write_op(CPUX86State *env, struct x86_decode *d, struct x86_decode_op *op, int size,
++                        target_ulong val)
++{
++    if (op->type == X86_VAR_RM) {
++        calc_modrm_operand(env, d, op);
++    }
++    return op->type != X86_VAR_IMMEDIATE && op->type != X86_VAR_OFFSET && !write_val_ext(env, op, val, size) &&
++           !env->exception_injected;
++}
++
++static bool vb_push(CPUState *cpu, CPUX86State *env, target_ulong val, int size)
++{
++    uint32_t esp = (uint32_t)env->regs[R_ESP] - size;
++
++    if (x86_write_mem(cpu, &val, esp, size) != MMU_TRANSLATE_SUCCESS) {
++        return false;
++    }
++    env->regs[R_ESP] = esp;
++    return true;
++}
++
++static bool vb_pop(CPUState *cpu, CPUX86State *env, target_ulong *val, int size)
++{
++    uint32_t esp = (uint32_t)env->regs[R_ESP];
++
++    *val = 0;
++    if (x86_read_mem(cpu, val, esp, size) != MMU_TRANSLATE_SUCCESS) {
++        return false;
++    }
++    env->regs[R_ESP] = (uint32_t)(esp + size);
++    return true;
++}
++
++static target_ulong vb_sext(target_ulong v, int size)
++{
++    return size == 1 ? (target_ulong)(int8_t)v : size == 2 ? (target_ulong)(int16_t)v : (target_ulong)(int32_t)v;
++}
++
++static void vb_logic_flags(CPUX86State *env, target_ulong res, int size)
++{
++    if (size == 1) {
++        SET_FLAGS_OSZAPC_LOGIC8(env, 0, 0, res);
++    } else if (size == 2) {
++        SET_FLAGS_OSZAPC_LOGIC16(env, 0, 0, res);
++    } else {
++        SET_FLAGS_OSZAPC_LOGIC32(env, 0, 0, res);
++    }
++}
++
++/* the instructions vb_exec_extra knows (stack ones only with a flat stack) */
++static int vbx_mask = -1;
++
++static bool vb_extra_ok(struct x86_decode *d, int ss_flat)
++{
++    if (vbx_mask < 0) {
++        const char *e = getenv("VIRARTH_VBX");
++        vbx_mask = e ? (int)strtol(e, NULL, 0) : 0xff;
++    }
++    switch (d->cmd) {
++    case X86_DECODE_CMD_PUSH: case X86_DECODE_CMD_POP: case X86_DECODE_CMD_CALL_NEAR:
++    case X86_DECODE_CMD_CALL_NEAR_ABS_INDIRECT: case X86_DECODE_RET_NEAR: case X86_DECODE_CMD_LEAVE:
++    case X86_DECODE_CMD_PUSHF:
++        /* pop r/m (8f) computes its address after the pop: rare, left out */
++        return (vbx_mask & 1) && ss_flat && d->addressing_size == 4 &&
++               !(d->cmd == X86_DECODE_CMD_POP && d->opcode[0] == 0x8f);
++    case X86_DECODE_CMD_LEA:
++        return vbx_mask & 2;
++    case X86_DECODE_CMD_SHR: case X86_DECODE_CMD_SAR:
++        return vbx_mask & 4;
++    case X86_DECODE_CMD_IMUL_2: case X86_DECODE_CMD_IMUL_3:
++        return vbx_mask & 8;
++    case X86_DECODE_CMD_CWD: case X86_DECODE_CMD_CBW:
++        return vbx_mask & 16;
++    case X86_DECODE_CMD_SETXX: case X86_DECODE_CMD_CMOV:
++        return vbx_mask & 32;
++    case X86_DECODE_CMD_JMP_NEAR_ABS_INDIRECT:
++        return vbx_mask & 64;
++    case X86_DECODE_CMD_NEG: case X86_DECODE_CMD_NOP:
++        return vbx_mask & 128;
++    default:
++        return false;
++    }
++}
++
++static bool vb_is_stack_cmd(struct x86_decode *d)
++{
++    switch (d->cmd) {
++    case X86_DECODE_CMD_PUSH: case X86_DECODE_CMD_POP: case X86_DECODE_CMD_CALL_NEAR:
++    case X86_DECODE_CMD_CALL_NEAR_ABS_INDIRECT: case X86_DECODE_RET_NEAR: case X86_DECODE_CMD_LEAVE:
++    case X86_DECODE_CMD_PUSHF:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static bool vb_exec_extra(CPUState *cpu, CPUX86State *env, struct x86_decode *d)
++{
++    int size = d->operand_size;
++    target_ulong next = env->eip + d->len, a, b, res;
++
++    switch (d->cmd) {
++    case X86_DECODE_CMD_PUSH:
++        if (!vb_read_op(env, d, &d->op[0], size, &a) || env->exception_injected) {
++            return false;
++        }
++        if (d->op[0].type == X86_VAR_REG && d->op[0].regptr == (void *)&env->regs[R_ESP]) {
++            a = (uint32_t)env->regs[R_ESP];     /* push esp: the value before the push */
++        }
++        if (!vb_push(cpu, env, a, size)) {
++            return false;
++        }
++        break;
++    case X86_DECODE_CMD_PUSHF:
++        lflags_to_rflags(env);
++        if (!vb_push(cpu, env, env->eflags & ~(VM_MASK | RF_MASK), size)) {
++            return false;
++        }
++        break;
++    case X86_DECODE_CMD_POP:
++        if (!vb_pop(cpu, env, &a, size)) {
++            return false;
++        }
++        write_val_to_reg(d->op[0].regptr, a, size);
++        break;
++    case X86_DECODE_CMD_CALL_NEAR:
++        if (!vb_push(cpu, env, next, size)) {
++            return false;
++        }
++        next += d->op[0].val;
++        break;
++    case X86_DECODE_CMD_CALL_NEAR_ABS_INDIRECT:
++        if (!vb_read_op(env, d, &d->op[0], size, &a) || env->exception_injected || !vb_push(cpu, env, next, size)) {
++            return false;
++        }
++        next = a;
++        break;
++    case X86_DECODE_CMD_JMP_NEAR_ABS_INDIRECT:
++        if (!vb_read_op(env, d, &d->op[0], size, &a) || env->exception_injected) {
++            return false;
++        }
++        next = a;
++        break;
++    case X86_DECODE_RET_NEAR:
++        if (!vb_pop(cpu, env, &a, size)) {
++            return false;
++        }
++        if (d->op[0].type == X86_VAR_IMMEDIATE) {
++            env->regs[R_ESP] = (uint32_t)(env->regs[R_ESP] + (uint16_t)d->op[0].val);
++        }
++        next = a;
++        break;
++    case X86_DECODE_CMD_LEAVE:
++        a = env->regs[R_ESP];
++        env->regs[R_ESP] = (uint32_t)env->regs[R_EBP];
++        if (!vb_pop(cpu, env, &b, size)) {
++            env->regs[R_ESP] = a;
++            return false;
++        }
++        write_reg(env, R_EBP, b, size);
++        break;
++    case X86_DECODE_CMD_LEA:
++        if (d->op[1].type != X86_VAR_RM || d->modrm.mod == 3) {
++            return false;
++        }
++        calc_modrm_operand(env, d, &d->op[1]);
++        write_val_to_reg(d->op[0].regptr, d->op[1].addr, size);
++        break;
++    case X86_DECODE_CMD_SHR:
++    case X86_DECODE_CMD_SAR: {
++        int bits = size * 8, cnt;
++        target_ulong mask = size == 4 ? 0xffffffff : (1u << bits) - 1;
++
++        if (!vb_read_op(env, d, &d->op[1], 1, &b) || !vb_read_op(env, d, &d->op[0], size, &a) ||
++            env->exception_injected) {
++            return false;
++        }
++        cnt = b & 0x1f;
++        if (!cnt) {
++            break;
++        }
++        a &= mask;
++        if (d->cmd == X86_DECODE_CMD_SHR) {
++            res = cnt >= bits ? 0 : a >> cnt;
++            if (!vb_write_op(env, d, &d->op[0], size, res)) {
++                return false;
++            }
++            vb_logic_flags(env, res, size);
++            SET_FLAGS_OxxxxC(env, cnt == 1 ? (a >> (bits - 1)) & 1 : 0, cnt > bits ? 0 : (a >> (cnt - 1)) & 1);
++        } else {
++            int64_t s = (int64_t)(int32_t)vb_sext(a, size);
++
++            res = (target_ulong)(s >> (cnt >= bits ? bits - 1 : cnt)) & mask;
++            if (!vb_write_op(env, d, &d->op[0], size, res)) {
++                return false;
++            }
++            vb_logic_flags(env, res, size);
++            SET_FLAGS_OxxxxC(env, 0, (s >> (cnt > bits ? bits - 1 : cnt - 1)) & 1);
++        }
++        break;
++    }
++    case X86_DECODE_CMD_IMUL_2:
++    case X86_DECODE_CMD_IMUL_3: {
++        int64_t p;
++        bool ovf;
++
++        if (size == 1) {
++            return false;
++        }
++        if (d->cmd == X86_DECODE_CMD_IMUL_2) {
++            a = read_val_from_reg(d->op[0].regptr, size);
++            if (!vb_read_op(env, d, &d->op[1], size, &b)) {
++                return false;
++            }
++        } else if (!vb_read_op(env, d, &d->op[1], size, &a) || !vb_read_op(env, d, &d->op[2], size, &b)) {
++            return false;
++        }
++        if (env->exception_injected) {
++            return false;
++        }
++        p = (int64_t)(int32_t)vb_sext(a, size) * (int64_t)(int32_t)vb_sext(b, size);
++        res = size == 2 ? (uint16_t)p : (uint32_t)p;
++        ovf = (int64_t)(int32_t)vb_sext(res, size) != p;
++        write_val_to_reg(d->op[0].regptr, res, size);
++        vb_logic_flags(env, res, size);
++        SET_FLAGS_OxxxxC(env, ovf, ovf);
++        break;
++    }
++    case X86_DECODE_CMD_NOP:
++        break;
++    case X86_DECODE_CMD_NEG:      /* (QEMU's exec_neg writes its result to the wrong operand) */
++        if (!vb_read_op(env, d, &d->op[0], size, &a) || env->exception_injected) {
++            return false;
++        }
++        res = 0 - a;
++        if (!vb_write_op(env, d, &d->op[0], size, res)) {
++            return false;
++        }
++        if (size == 1) {
++            SET_FLAGS_OSZAPC_SUB8(env, 0, a, res);
++        } else if (size == 2) {
++            SET_FLAGS_OSZAPC_SUB16(env, 0, a, res);
++        } else {
++            SET_FLAGS_OSZAPC_SUB32(env, 0, a, res);
++        }
++        break;
++    case X86_DECODE_CMD_CWD:      /* cwd / cdq */
++        a = read_reg(env, R_EAX, size);
++        write_reg(env, R_EDX, (vb_sext(a, size) >> (size * 8 - 1)) & 1 ? (target_ulong)-1 : 0, size);
++        break;
++    case X86_DECODE_CMD_CBW:      /* cbw / cwde */
++        write_reg(env, R_EAX, vb_sext(read_reg(env, R_EAX, size / 2), size / 2), size);
++        break;
++    case X86_DECODE_CMD_SETXX:
++        lflags_to_rflags(env);
++        if (!vb_write_op(env, d, &d->op[0], 1, vb_cond(env, d->opcode[d->opcode_len - 1] & 0xf))) {
++            return false;
++        }
++        break;
++    case X86_DECODE_CMD_CMOV:
++        if (!vb_read_op(env, d, &d->op[1], size, &b) || env->exception_injected) {
++            return false;
++        }
++        lflags_to_rflags(env);
++        if (vb_cond(env, d->opcode[d->opcode_len - 1] & 0xf)) {
++            write_val_to_reg(d->op[0].regptr, b, size);
++        }
++        break;
++    default:
++        return false;
++    }
++    env->eip = next;
++    return true;
++}
++
++/*
++ * QEMU's decoder aborts the whole of QEMU on an opcode it doesn't know (popf, x87, ...), and a burst that follows
++ * calls and jumps can reach any code: only opcodes the burst may run are handed to it.
++ */
++static bool vb_opcode_ok(const uint8_t *b, int len)
++{
++    int i = 0;
++
++    while (i < len && (b[i] == 0x66 || b[i] == 0x67 || b[i] == 0xf2 || b[i] == 0xf3 || b[i] == 0xf0 ||
++                       b[i] == 0x26 || b[i] == 0x2e || b[i] == 0x36 || b[i] == 0x3e || b[i] == 0x64 || b[i] == 0x65)) {
++        i++;
++    }
++    if (i >= len - 1) {
++        return false;
++    }
++    if (b[i] == 0x0f) {
++        uint8_t o = b[i + 1];
++
++        return (o >= 0x80 && o <= 0x9f) || (o >= 0x40 && o <= 0x4f) || o == 0xaf || o == 0xb6 || o == 0xb7 ||
++               o == 0xbe || o == 0xbf;
++    }
++    switch (b[i]) {
++    case 0x00 ... 0x05: case 0x08 ... 0x0d: case 0x10 ... 0x15: case 0x18 ... 0x1d:
++    case 0x20 ... 0x25: case 0x28 ... 0x2d: case 0x30 ... 0x35: case 0x38 ... 0x3d:
++    case 0x40 ... 0x5f: case 0x68 ... 0x6b: case 0x70 ... 0x7f: case 0x80: case 0x81: case 0x83:
++    case 0x84: case 0x85: case 0x88 ... 0x8b: case 0x8d: case 0x90: case 0x98: case 0x99: case 0x9c:
++    case 0xa0 ... 0xa5: case 0xa8 ... 0xad: case 0xb0 ... 0xbf: case 0xc0 ... 0xc3: case 0xc6: case 0xc7:
++    case 0xc9: case 0xd0 ... 0xd3: case 0xe4 ... 0xe9: case 0xeb ... 0xef: case 0xf6: case 0xf7: case 0xfe: case 0xff:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void whpx_vga_burst(CPUState *cpu)
++{
++    CPUX86State *env = &X86_CPU(cpu)->env;
++    WHV_VP_EXIT_CONTEXT *vp = &cpu->accel->exit_ctx.VpContext;
++    int n, idle = 0, ss_flat = -1;
++    /* instruction bytes already fetched in this burst (a loop runs the same few instructions) */
++    static __thread struct { target_ulong lin; uint8_t b[16]; } fc[32];
++    bool locked = !bql_locked();
++    int64_t t_start = 0;
++
++    vbs_tick();
++    if (vbs_on > 0) {
++        t_start = g_get_monotonic_time();
++        vbs.bursts++;
++    }
++    memset(fc, 0xff, sizeof(fc));
++    /* one lock for the burst instead of one per VGA access */
++    if (locked) {
++        bql_lock();
++    }
++    vb.looping = true;
++    for (n = 0; n < 4096 && idle < 48; n++) {
++        struct x86_decode d = { 0 };
++        uint8_t bytes[16];
++        x86_insn_stream stream = { .bytes = bytes, .len = 15 };
++        target_ulong lin = vp->Cs.Base + env->eip;
++        int first = MIN(15, 0x1000 - (lin & 0xfff));
++        target_ulong regs[CPU_NB_REGS], eip, eflags, cc_src, cc_dst, cc_src2;
++        int cc_op;
++        bool extra = false, fault = false;
++
++        if (qatomic_read(&cpu->exit_request) ||
++            ((cpu->interrupt_request & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI |
++                                        CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI)) &&
++             (env->eflags & IF_MASK))) {
++            vbs_stop(VBS_IRQ, NULL);
++            break;
++        }
++        /* fetch: the second page only if the instruction may run into it */
++        if (fc[lin % 32].lin == lin) {
++            memcpy(bytes, fc[lin % 32].b, 16);
++        } else if (x86_read_mem(cpu, bytes, lin, first) != MMU_TRANSLATE_SUCCESS ||
++            (first < 15 && x86_read_mem(cpu, bytes + first, lin + first, 15 - first) != MMU_TRANSLATE_SUCCESS)) {
++            env->exception_injected = 0;
++            vbs_stop(VBS_FETCH, NULL);
++            break;
++        } else {
++            fc[lin % 32].lin = lin;
++            memcpy(fc[lin % 32].b, bytes, 16);
++        }
++        if (!vb_opcode_ok(bytes, 15)) {
++            vbs_stop(VBS_UNSUP, NULL);
++            break;
++        }
++        decode_instruction_stream(env, &d, &stream);
++        if (d.lock || d.len <= 0 || d.len > 15) {
++            vbs_stop(VBS_LOCK, &d);
++            break;
++        }
++        if (d.rep && d.cmd != X86_DECODE_CMD_MOVS && d.cmd != X86_DECODE_CMD_STOS &&
++            d.cmd != X86_DECODE_CMD_LODS) {
++            vbs_stop(VBS_REP, &d);
++            break;
++        }
++        switch (d.cmd) {
++        case X86_DECODE_CMD_MOV: case X86_DECODE_CMD_ADD: case X86_DECODE_CMD_OR: case X86_DECODE_CMD_ADC:
++        case X86_DECODE_CMD_SBB: case X86_DECODE_CMD_AND: case X86_DECODE_CMD_SUB:
++        case X86_DECODE_CMD_XOR: case X86_DECODE_CMD_CMP: case X86_DECODE_CMD_INC: case X86_DECODE_CMD_DEC:
++        case X86_DECODE_CMD_TST: case X86_DECODE_CMD_NOT: case X86_DECODE_CMD_MOVZX: case X86_DECODE_CMD_MOVSX:
++        case X86_DECODE_CMD_OUT: case X86_DECODE_CMD_IN: case X86_DECODE_CMD_MOVS: case X86_DECODE_CMD_STOS:
++        case X86_DECODE_CMD_LODS: case X86_DECODE_CMD_JXX: case X86_DECODE_CMD_JMP_NEAR: case X86_DECODE_CMD_SHL:
++            break;
++        default:
++            if (ss_flat < 0 && vb_is_stack_cmd(&d)) {
++                ss_flat = vb_ss_flat(cpu);
++            }
++            if (vb_extra_ok(&d, ss_flat > 0)) {
++                extra = true;
++                break;
++            }
++            vbs_stop(VBS_UNSUP, &d);
++            n = 4097; /* stop: left to the hardware */
++            continue;
++        }
++        if (d.cmd == X86_DECODE_CMD_IN || d.cmd == X86_DECODE_CMD_OUT) {
++            /*
++             * VGA ports only. Other devices may want the CPU state, which is the exit's, not the burst's: QEMU's
++             * kvmvapic (port 0x7e, written by the Windows NT 4.0 HAL it patched) and vmport call
++             * cpu_synchronize_state, which would put back the registers the burst had moved on.
++             */
++            uint16_t port = (d.opcode[d.opcode_len - 1] & 0x08) ? (uint16_t)env->regs[R_EDX] : bytes[d.len - 1];
++
++            if (port < 0x3b0 || port > 0x3df) {
++                vbs_stop(VBS_UNSUP, &d);
++                break;
++            }
++        }
++
++        memcpy(regs, env->regs, sizeof(regs));
++        eip = env->eip; eflags = env->eflags;
++        cc_src = env->cc_src; cc_dst = env->cc_dst; cc_src2 = env->cc_src2; cc_op = env->cc_op;
++        vb.touched = false;
++
++        if (d.cmd == X86_DECODE_CMD_JXX) {
++            uint8_t op = d.opcode[d.opcode_len - 1];
++            target_ulong disp = sign(d.displacement, d.displacement_size);
++
++            lflags_to_rflags(env);
++            env->eip += d.len;
++            if (vb_cond(env, op & 0xf)) {
++                env->eip += disp;
++            }
++        } else if (d.cmd == X86_DECODE_CMD_JMP_NEAR) {
++            env->eip += d.len + d.op[0].val;
++        } else if (extra) {
++            fault = !vb_exec_extra(cpu, env, &d);
++        } else {
++            exec_instruction(env, &d);
++        }
++        if (d.operand_size == 2 && (d.cmd == X86_DECODE_CMD_JXX || d.cmd == X86_DECODE_CMD_JMP_NEAR ||
++                                    d.cmd == X86_DECODE_CMD_CALL_NEAR || d.cmd == X86_DECODE_RET_NEAR ||
++                                    d.cmd == X86_DECODE_CMD_CALL_NEAR_ABS_INDIRECT ||
++                                    d.cmd == X86_DECODE_CMD_JMP_NEAR_ABS_INDIRECT)) {
++            env->eip &= 0xffff;
++        } else {
++            env->eip = (uint32_t)env->eip;
++        }
++
++        if (fault || env->exception_injected) {
++            /* undo it; the hardware runs the instruction again and takes the fault itself */
++            memcpy(env->regs, regs, sizeof(regs));
++            env->eip = eip; env->eflags = eflags;
++            env->cc_src = cc_src; env->cc_dst = cc_dst; env->cc_src2 = cc_src2; env->cc_op = cc_op;
++            env->exception_injected = 0;
++            vbs_stop(VBS_EXC, NULL);
++            break;
++        }
++        if (vbs_on > 0) {
++            vbs.insns++;
++        }
++        idle = vb.touched ? 0 : idle + 1;
++    }
++    if (vbs_on > 0) {
++        if (n == 4096) {
++            vbs_stop(VBS_MAX, NULL);
++        } else if (idle >= 48) {
++            vbs_stop(VBS_IDLE, NULL);
++        }
++        vbs.us += g_get_monotonic_time() - t_start;
++    }
++    vb.looping = false;
++    if (locked) {
++        bql_unlock();
++    }
++}
++
+ static void whpx_init_emu(void)
+ {
+     init_decoder();
+@@ -2489,9 +3230,29 @@
+ 
+         whpx_inject_exceptions(cpu);
+ 
+-        hr = whp_dispatch.WHvRunVirtualProcessor(
+-            whpx->partition, cpu->cpu_index,
+-            &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
++        {
++            int64_t t_run = vbs_on > 0 ? g_get_monotonic_time() : 0;
++
++            hr = whp_dispatch.WHvRunVirtualProcessor(
++                whpx->partition, cpu->cpu_index,
++                &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
++            if (vbs_on > 0) {
++                WHV_RUN_VP_EXIT_REASON r = vcpu->exit_ctx.ExitReason;
++
++                vbs.run_us += g_get_monotonic_time() - t_run;
++                if (r == WHvRunVpExitReasonMemoryAccess) {
++                    vbs.mmio++;
++                } else if (r == WHvRunVpExitReasonX64IoPortAccess) {
++                    vbs.io++;
++                    vbs.port[vcpu->exit_ctx.IoPortAccess.PortNumber]++;
++                } else if (r == WHvRunVpExitReasonX64Halt) {
++                    vbs.halt++;
++                } else {
++                    vbs.other++;
++                }
++            }
++            vbs_tick();
++        }
+ 
+         if (FAILED(hr)) {
+             error_report("WHPX: Failed to exec a virtual processor,"

@@ -1,0 +1,18 @@
+Virarth: when vmmouse has a new absolute position it raises a PS/2 mouse interrupt so the guest reads it.
+That PS/2 packet moved 1 to the right. Windows 9x's own PS/2 driver applied it between the absolute
+positions the Virarth agent sets, so the pointer shook. The packet now carries no movement.
+
+--- a/hw/input/ps2.c
++++ b/hw/input/ps2.c
+@@ -865,7 +865,10 @@
+ void ps2_mouse_fake_event(PS2MouseState *s)
+ {
+     trace_ps2_mouse_fake_event(s);
+-    s->mouse_dx++;
++    /*
++     * Virarth: only the interrupt matters (it makes the guest read vmmouse). The packet used to move 1 to the
++     * right, which Windows' own PS/2 driver applied between the absolute positions: the pointer shook.
++     */
+     ps2_mouse_sync(DEVICE(s));
+ }
+ 

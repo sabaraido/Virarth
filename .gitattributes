@@ -1,0 +1,6 @@
+# Build scripts run in MSYS2 bash; CRLF breaks them (and qemu-3dfx's checksum checks).
+*.sh text eol=lf
+# Patches must stay byte-for-byte as generated.
+*.patch -text
+# Guest driver binaries
+agent/vendor/** -text

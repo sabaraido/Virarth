@@ -1,0 +1,120 @@
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -81,9 +81,66 @@
+     return NULL;
+ }
+ 
++#ifdef CONFIG_WIN32
++/*
++ * Virarth: the GUI that shows this VM passes the window its screen goes into (VIRARTH_PARENT_HWND, a number).
++ * The SDL window is then created hidden, made a borderless child of that window and only then shown, so it
++ * never appears on the desktop first. Without the variable, or if that window is gone, nothing changes.
++ */
++static HWND virarth_parent(void)
++{
++    const char *s = getenv("VIRARTH_PARENT_HWND");
++    HWND parent = s && *s ? (HWND)(uintptr_t)strtoull(s, NULL, 0) : NULL;
++    return parent && IsWindow(parent) ? parent : NULL;
++}
++
++static void virarth_adopt(struct sdl2_console *scon, HWND parent)
++{
++    SDL_SysWMinfo info;
++    HWND h;
++    LONG_PTR style;
++
++    SDL_VERSION(&info.version);
++    if (!SDL_GetWindowWMInfo(scon->real_window, &info)) {
++        return;
++    }
++    h = info.info.win.window;
++    style = GetWindowLongPtrW(h, GWL_STYLE);
++    style &= ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
++    SetWindowLongPtrW(h, GWL_STYLE, style | WS_CHILD);
++    SetParent(h, parent);
++    SetWindowPos(h, NULL, 0, 0, surface_width(scon->surface), surface_height(scon->surface),
++                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
++}
++
++/*
++ * Virarth: as a child window, SDL's resize doesn't take effect, so the GUI sizes the window. When the guest
++ * switches modes the parent is told the new resolution at once (WM_APP + 56h, wParam = width, lParam = height);
++ * otherwise the new picture stays stretched over the old size until the GUI notices.
++ */
++static void virarth_tell_parent(struct sdl2_console *scon, int w, int h)
++{
++    SDL_SysWMinfo info;
++    HWND parent;
++
++    SDL_VERSION(&info.version);
++    if (!scon->real_window || !SDL_GetWindowWMInfo(scon->real_window, &info) ||
++        !(GetWindowLongPtrW(info.info.win.window, GWL_STYLE) & WS_CHILD)) {
++        return;
++    }
++    parent = GetParent(info.info.win.window);
++    if (parent) {
++        PostMessageW(parent, WM_APP + 0x56, (WPARAM)w, (LPARAM)h);
++    }
++}
++#endif
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+     int flags = 0;
++#ifdef CONFIG_WIN32
++    HWND parent = gui_fullscreen ? NULL : virarth_parent();
++#endif
+ 
+     if (!scon->surface) {
+         return;
+@@ -98,6 +155,11 @@
+     if (scon->hidden) {
+         flags |= SDL_WINDOW_HIDDEN;
+     }
++#ifdef CONFIG_WIN32
++    if (parent) {
++        flags |= SDL_WINDOW_HIDDEN;     /* shown below, once it is inside the GUI */
++    }
++#endif
+ #ifdef CONFIG_OPENGL
+     if (scon->opengl) {
+         flags |= SDL_WINDOW_OPENGL;
+@@ -133,6 +195,14 @@
+     }
+ 
+     sdl_update_caption(scon);
++#ifdef CONFIG_WIN32
++    if (parent) {
++        virarth_adopt(scon, parent);
++        if (!scon->hidden) {
++            SDL_ShowWindow(scon->real_window);
++        }
++    }
++#endif
+ }
+ 
+ void sdl2_window_destroy(struct sdl2_console *scon)
+@@ -162,6 +232,9 @@
+     SDL_SetWindowSize(scon->real_window,
+                       surface_width(scon->surface),
+                       surface_height(scon->surface));
++#ifdef CONFIG_WIN32
++    virarth_tell_parent(scon, surface_width(scon->surface), surface_height(scon->surface));
++#endif
+ }
+ 
+ static void sdl2_redraw(struct sdl2_console *scon)
+@@ -976,8 +1049,12 @@
+         wndproc_fxui_prepare(s);
+     else
+         wndproc_fxui_release(s);
+-    if (s->res > 0)
++    if (s->res > 0) {
+         SDL_SetWindowSize(s->scon->real_window, (s->res & 0xFFFFU), (s->res >> 0x10));
++#ifdef CONFIG_WIN32
++        virarth_tell_parent(s->scon, (s->res & 0xFFFFU), (s->res >> 0x10));
++#endif
++    }
+     if (s->opaque || !s->render_pause)
+         graphic_hw_passthrough(s->scon->dcl.con, s->render_pause);
+ }

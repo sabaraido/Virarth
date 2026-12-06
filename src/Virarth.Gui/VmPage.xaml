@@ -1,0 +1,125 @@
+﻿<UserControl x:Class="Virarth.Gui.VmPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Virarth.Gui">
+    <Grid>
+        <!-- Running: the VM's screen (QEMU's window, adopted) -->
+        <!-- Hidden, not Collapsed: the host window must exist for QEMU's window to be moved into it. -->
+        <Grid x:Name="ScreenArea">
+            <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <Grid.RowDefinitions><RowDefinition /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+            <local:ConsoleHost x:Name="ConsoleView" Visibility="Hidden" />
+            <!-- Only when the guest screen is bigger than the tab (the window is maximized, say) -->
+            <ScrollBar x:Name="VScroll" Grid.Column="1" Orientation="Vertical" Visibility="Collapsed"
+                       ValueChanged="Scroll_ValueChanged" />
+            <ScrollBar x:Name="HScroll" Grid.Row="1" Orientation="Horizontal" Visibility="Collapsed"
+                       ValueChanged="Scroll_ValueChanged" />
+        </Grid>
+
+        <!-- Stopped (or the window isn't there yet): summary, like VMware's VM tab -->
+        <ScrollViewer x:Name="Summary" VerticalScrollBarVisibility="Auto">
+            <Grid Margin="24,16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MinWidth="320" />
+                    <ColumnDefinition Width="32" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.ColumnSpan="3" Text="{Binding Name}" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
+
+                <StackPanel Grid.Row="1">
+                    <!-- Files the settings name that aren't there (moved, deleted, a drive not plugged in) -->
+                    <Border Visibility="{Binding HasMissing, Converter={StaticResource BoolToVisibility}}"
+                            Background="#FFF4E5" BorderBrush="#E8A33D" BorderThickness="1" CornerRadius="4"
+                            Padding="10,8" Margin="0,0,0,14">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Left" Text="⚠" FontSize="16" Foreground="#B26A00" Margin="0,0,8,0" />
+                            <TextBlock Text="{Binding MissingText}" TextWrapping="Wrap" Foreground="#5C3A00" />
+                        </DockPanel>
+                    </Border>
+                    <TextBlock>
+                        <Hyperlink Click="PowerOn_Click" IsEnabled="{Binding Stopped}">
+                            <Run Text="▶" Foreground="ForestGreen" /> <Run Text="この仮想マシンをパワーオン" />
+                        </Hyperlink>
+                    </TextBlock>
+                    <TextBlock Margin="0,6,0,0">
+                        <Hyperlink Click="PowerOnCd_Click" IsEnabled="{Binding Stopped}">
+                            <Run Text="💿" /> <Run Text="CD から起動（OS のインストール）" />
+                        </Hyperlink>
+                    </TextBlock>
+                    <TextBlock Margin="0,6,0,0">
+                        <Hyperlink Click="PowerOnFloppy_Click" IsEnabled="{Binding Stopped}">
+                            <Run Text="💾" /> <Run Text="フロッピーから起動" />
+                        </Hyperlink>
+                    </TextBlock>
+                    <TextBlock Margin="0,6,0,0">
+                        <Hyperlink Click="Settings_Click" IsEnabled="{Binding Stopped}">
+                            <Run Text="⚙" /> <Run Text="仮想マシン設定を編集" />
+                        </Hyperlink>
+                    </TextBlock>
+
+                    <!-- Virarth Tools' agent has never connected: suggest installing them -->
+                    <Border Visibility="{Binding ToolsMissing, Converter={StaticResource BoolToVisibility}}"
+                            Background="{StaticResource AccentSoft}" CornerRadius="8" Padding="14,10" Margin="0,16,0,0">
+                        <StackPanel>
+                            <TextBlock Text="Virarth Tools を入れましょう" FontWeight="SemiBold" />
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,6"
+                                       Text="Windows を入れ終わったら、Virarth Tools を入れてください。マウスが画面に閉じ込められなくなり、クリップボードの共有・共有フォルダ・画面の大きさ合わせ・シャットダウンボタンが使えるようになります。" />
+                            <TextBlock>
+                                <Hyperlink Click="InstallTools_Click"><Run Text="Virarth Tools を入れる" /></Hyperlink>
+                            </TextBlock>
+                        </StackPanel>
+                    </Border>
+
+                    <TextBlock Style="{StaticResource SectionHeader}" Text="デバイス" />
+                    <ItemsControl ItemsSource="{Binding Devices}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="0,3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="28" />
+                                        <ColumnDefinition Width="150" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding Icon}" />
+                                    <TextBlock Grid.Column="1" Text="{Binding Name}" />
+                                    <TextBlock Grid.Column="2" Text="{Binding Value}" Opacity="0.75" TextTrimming="CharacterEllipsis" />
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="2" Width="340">
+                    <Border Background="Black" Height="255" CornerRadius="4">
+                        <TextBlock Text="{Binding ScreenText}" Foreground="#99FFFFFF" HorizontalAlignment="Center"
+                                   VerticalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="16" />
+                    </Border>
+                    <TextBlock Style="{StaticResource SectionHeader}" Text="仮想マシンの詳細" />
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition />
+                        </Grid.RowDefinitions>
+                        <TextBlock Style="{StaticResource Label}" Text="状態" />
+                        <TextBlock Style="{StaticResource Value}" Grid.Column="1" Text="{Binding StateText}" />
+                        <TextBlock Style="{StaticResource Label}" Grid.Row="1" Text="OS" />
+                        <TextBlock Style="{StaticResource Value}" Grid.Row="1" Grid.Column="1" Text="{Binding PresetName}" />
+                        <TextBlock Style="{StaticResource Label}" Grid.Row="2" Text="Virarth Tools" />
+                        <TextBlock Style="{StaticResource Value}" Grid.Row="2" Grid.Column="1" Text="{Binding AgentText}" TextWrapping="Wrap" />
+                        <TextBlock Style="{StaticResource Label}" Grid.Row="3" Text="場所" />
+                        <TextBlock Style="{StaticResource Value}" Grid.Row="3" Grid.Column="1">
+                            <Hyperlink Click="OpenFolder_Click"><Run Text="{Binding Folder, Mode=OneWay}" /></Hyperlink>
+                        </TextBlock>
+                    </Grid>
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

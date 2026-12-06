@@ -1,0 +1,31 @@
+WINVBE 1.2 by ages2001: VESA/VBE display driver for Windows 3.1 (GPL-3.0, see GPL3.TXT)
+https://github.com/ages2001/WINVBE
+
+WINVBE.DRV  the display driver (Windows 3.1 / WfW 3.11)
+WINVBE.386  its helper VxD for 386 enhanced mode (write combining, full-screen DOS boxes)
+WVBSRC.ZIP  the source these two were built from, and VIRARTH/build.sh, the script that built them
+
+Source: the SRC folder of the v1.2 release, WINVBE_v1.2.zip
+        (sha256 a8debf987b46c839b1d98a3be25b9604e174466d371e737fa5d96ef99fa0b842),
+        only the parts these two files are built from (drv, vxd, res and three of the tools).
+Built without any Microsoft files: the bitmaps, cursors and icons are WINVBE's own artwork, not the
+ones of Microsoft's VGA driver that the release's WINVBE.DRV carries.
+
+Changed by Virarth:
+  - tools/stockres.py (core_bmp): WINVBE's own bitmaps are written with a BITMAPCOREHEADER, as in
+    Microsoft's Windows 3.x display drivers. Japanese Windows 3.1 only reads that format for the system
+    bitmaps (window buttons, scroll arrows); with the BITMAPINFOHEADER ones it ended at start-up with
+    "load error: PROGMAN.EXE".
+  - drv/display.lnk: the code segments are MOVEABLE (upstream: FIXED; the data stays FIXED). Windows 3.x
+    puts a DLL's FIXED segments below 1 MB, and WINVBE's 83 KB of code used up what Japanese Windows 3.1
+    had left there: in 16-bit colour no program could start ("load error: PROGMAN.EXE" again), and
+    Windows' Sound Blaster driver found no memory for its DMA buffer. Moveable code is placed above 1 MB;
+    moving it only copies it (the selectors stay), so the code called at interrupt time keeps working.
+    GlobalFix and GlobalPageLock would put it back below 1 MB. (This wlink swaps "segment type CODE" and
+    "type DATA", so display.lnk names the classes instead.)
+
+The Virarth Tools installer copies both files to WINDOWS\SYSTEM and sets SYSTEM.INI:
+  [boot] display.drv=winvbe.drv, [386Enh] device=winvbe.386, and [WINVBE] Width=1024, Height=768,
+  Depth=8 (256 colours, which palette-based games want; 16 bits per pixel works too).
+WINVBE needs QEMU's standard VGA (-vga std, Bochs VBE); with the Cirrus card INSTALL leaves Windows' own
+display driver as it is.

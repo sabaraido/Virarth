@@ -1,0 +1,82 @@
+Virarth: two fixes for installing Windows 2000 under WHPX.
+1. -win2k-hack also delays the bus-master DMA completion IRQ by 1 ms (it delayed only every 16th PIO sector
+   write). Windows 2000's disk driver has a race when the IRQ comes too soon (VirtualBox's IRQDelay works
+   around the same bug); with a fast WHPX vCPU, GUI-mode Setup rebooted during component installation now
+   and then (right after IIS, 2 of 4 installs). Virarth passes -win2k-hack only until Windows is installed.
+2. WHPX register sync keeps all 80 bits of the x87 registers (upstream sent the mantissa only and the sign
+   and exponent from uninitialised stack) and the FPU data pointer.
+Apply after virarth-whpx-kick.patch.
+
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -920,7 +920,18 @@
+     /* end of transfer ? */
+     if (s->nsector == 0) {
+         s->status = READY_STAT | SEEK_STAT;
+-        ide_bus_set_irq(s->bus);
++        if (s->win2k_install_hack) {
++            /*
++             * The same Windows 2000 disk driver race as in ide_sector_write_cb, with bus-master DMA (what the
++             * driver uses after text-mode Setup): with a fast vCPU (WHPX) the completion IRQ can come before
++             * the driver is ready for it, and GUI-mode Setup reboots during component installation now and
++             * then. VirtualBox's IRQDelay workaround: 1 ms before the interrupt.
++             */
++            timer_mod(s->sector_write_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      (NANOSECONDS_PER_SECOND / 1000));
++        } else {
++            ide_bus_set_irq(s->bus);
++        }
+         goto eot;
+     }
+ 
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -473,11 +473,14 @@
+ 
+     /* 8 FP registers */
+     assert(whpx_register_names_legacy_fp[idx] == WHvX64RegisterFpMmx0);
++    /*
++     * All 80 bits: the sign and exponent are in High64. Upstream sent the mantissa only (High64 was
++     * uninitialised stack, often but not always what the last get had left there), so a full register
++     * sync while a guest thread had live x87 values (the guest switches the FPU lazily) could corrupt them.
++     */
+     for (i = 0; i < 8; i += 1, idx += 1) {
+-        vcxt.values[idx].Fp.AsUINT128.Low64 = env->fpregs[i].mmx.MMX_Q(0);
+-        /* vcxt.values[idx].Fp.AsUINT128.High64 =
+-               env->fpregs[i].mmx.MMX_Q(1);
+-        */
++        vcxt.values[idx].Fp.AsUINT128.Low64 = env->fpregs[i].d.low;
++        vcxt.values[idx].Fp.AsUINT128.High64 = env->fpregs[i].d.high;
+     }
+ 
+     /* FP control status register */
+@@ -496,7 +499,7 @@
+ 
+     /* XMM control status register */
+     assert(whpx_register_names_legacy_fp[idx] == WHvX64RegisterXmmControlStatus);
+-    vcxt.values[idx].XmmControlStatus.LastFpRdp = 0;
++    vcxt.values[idx].XmmControlStatus.LastFpRdp = env->fpdp;
+     vcxt.values[idx].XmmControlStatus.XmmStatusControl = env->mxcsr;
+     vcxt.values[idx].XmmControlStatus.XmmStatusControlMask = 0x0000ffff;
+     idx += 1;
+@@ -785,10 +788,8 @@
+     /* 8 FP registers */
+     assert(whpx_register_names_legacy_fp[idx] == WHvX64RegisterFpMmx0);
+     for (i = 0; i < 8; i += 1, idx += 1) {
+-        env->fpregs[i].mmx.MMX_Q(0) = vcxt.values[idx].Fp.AsUINT128.Low64;
+-        /* env->fpregs[i].mmx.MMX_Q(1) =
+-               vcxt.values[idx].Fp.AsUINT128.High64;
+-        */
++        env->fpregs[i].d.low = vcxt.values[idx].Fp.AsUINT128.Low64;
++        env->fpregs[i].d.high = vcxt.values[idx].Fp.AsUINT128.High64;
+     }
+ 
+     /* FP control status register */
+@@ -806,6 +807,7 @@
+     /* XMM control status register */
+     assert(whpx_register_names_legacy_fp[idx] == WHvX64RegisterXmmControlStatus);
+     env->mxcsr = vcxt.values[idx].XmmControlStatus.XmmStatusControl;
++    env->fpdp = vcxt.values[idx].XmmControlStatus.LastFpRdp;
+     idx += 1;
+ }
+ 

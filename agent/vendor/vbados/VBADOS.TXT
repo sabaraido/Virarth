@@ -1,0 +1,10 @@
+VBADOS 0.67 by Javier S. Pedro: DOS and Windows 3.x mouse drivers with VMware/QEMU (vmmouse) and
+VirtualBox mouse integration (GPL-2.0, see COPYING)
+
+Source:  https://git.javispedro.com/cgit/vbados.git  tag v0.67
+         (https://git.javispedro.com/cgit/vbados.git/snapshot/vbados-0.67.zip)
+Binary:  https://depot.javispedro.com/vbox/vbados/vbados.zip (= releases/vbados_0_67.zip), unchanged
+         (sha256 of the zip 824d74731d719ff4c8ca7914f6f93e554812fca3a9ef8c44317c1da728184d27)
+
+Virarth ships VBMOUSE.EXE (the DOS driver), VBMOUSE.DRV (the Windows 3.x driver that uses it),
+OEMSETUP.INF and VBMOUSE.EN. VBSF.EXE (VirtualBox shared folders) is left out.

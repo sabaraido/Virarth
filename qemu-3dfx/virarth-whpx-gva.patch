@@ -1,0 +1,60 @@
+Virarth: with WHPX, string I/O (rep insw ...) is done by QEMU's x86 emulator, whose own page walk put
+the data at the wrong guest-physical address once the guest remapped memory by paging: Windows 3.1 in
+386 enhanced mode loaded a corrupt KRNL386.EXE through the BIOS disk calls of its DOS VM and quit to DOS.
+The emulator now asks Hyper-V (WHvTranslateGva) to translate guest addresses.
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1331,7 +1331,52 @@
+     return 0;
+ }
+ 
++/*
++ * Virarth: the emulator's own page walk (walk_gpt) for string I/O put data at the wrong guest-physical address
++ * under Windows 3.1 enhanced mode (its DOS VMs are remapped by paging). Hyper-V knows the guest's translation
++ * exactly: ask it.
++ */
++static MMUTranslateResult whpx_mmu_gva_to_gpa(CPUState *cpu, target_ulong gva, uint64_t *gpa,
++                                              MMUTranslateFlags flags)
++{
++    WHV_TRANSLATE_GVA_FLAGS f = WHvTranslateGvaFlagSetPageTableBits;
++    WHV_TRANSLATE_GVA_RESULT res;
++    WHV_GUEST_PHYSICAL_ADDRESS out;
++    HRESULT hr;
++
++    f |= (flags & MMU_TRANSLATE_VALIDATE_WRITE) ? WHvTranslateGvaFlagValidateWrite : WHvTranslateGvaFlagValidateRead;
++    if (flags & MMU_TRANSLATE_VALIDATE_EXECUTE) {
++        f |= WHvTranslateGvaFlagValidateExecute;
++    }
++    if (flags & MMU_TRANSLATE_PRIV_CHECKS_EXEMPT) {
++        f |= WHvTranslateGvaFlagPrivilegeExempt;
++    }
++    hr = whp_dispatch.WHvTranslateGva(whpx_global.partition, cpu->cpu_index, gva, f, &res, &out);
++    if (FAILED(hr)) {
++        error_report("WHPX: Failed to translate GVA, hr=%08lx", hr);
++        return MMU_TRANSLATE_GPA_UNMAPPED;
++    }
++    switch (res.ResultCode) {
++    case WHvTranslateGvaResultSuccess:
++        *gpa = out;
++        return MMU_TRANSLATE_SUCCESS;
++    case WHvTranslateGvaResultPageNotPresent:
++        return MMU_TRANSLATE_PAGE_NOT_MAPPED;
++    case WHvTranslateGvaResultPrivilegeViolation:
++        return MMU_TRANSLATE_PRIV_VIOLATION;
++    case WHvTranslateGvaResultInvalidPageTableFlags:
++        return MMU_TRANSLATE_INVALID_PT_FLAGS;
++    case WHvTranslateGvaResultGpaNoReadAccess:
++        return MMU_TRANSLATE_GPA_NO_READ_ACCESS;
++    case WHvTranslateGvaResultGpaNoWriteAccess:
++        return MMU_TRANSLATE_GPA_NO_WRITE_ACCESS;
++    default:
++        return MMU_TRANSLATE_GPA_UNMAPPED;
++    }
++}
++
+ static const struct x86_emul_ops whpx_x86_emul_ops = {
++    .mmu_gva_to_gpa = whpx_mmu_gva_to_gpa,
+     .read_segment_descriptor = read_segment_descriptor,
+     .handle_io = handle_io,
+     .is_protected_mode = is_protected_mode,

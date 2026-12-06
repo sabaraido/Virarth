@@ -1,0 +1,11 @@
+qemu-3dfx guest wrappers (GPL-2.0, see LICENSE.TXT)
+
+Source: https://github.com/kjliew/qemu-3dfx  commit b94d988
+Built with MSYS2 MINGW32 (i686 gcc) and Open Watcom v2 for an emulated Pentium II (no SSE):
+CFLAGS -march=x86-64-v2 -mtune=generic -mfpmath=sse  ->  -march=pentium2 -mtune=pentium2
+  -D__USE_MINGW_ANSI_STDIO=0 (msvcrt printf; mingw-w64's is built with SSE2)
+LDFLAGS + a plain basename() (virarth_compat.c; mingw-w64's uses SSE2 code)
+Build scripts: qemu-3dfx/build-wrappers.sh in the Virarth source.
+FXMEMMAP.VXD is the prebuilt one from the repository.
+
+These only work with a QEMU built from the same qemu-3dfx commit.

@@ -1,0 +1,9 @@
+bin/
+obj/
+# Built by agent/build.ps1 (Zig + Open Watcom)
+agent/out/
+*.user
+.vs/
+# OpenGLide (qemu-3dfx host Glide) writes these into QEMU's working folder
+OpenGLid.ini
+OpenGLid.log

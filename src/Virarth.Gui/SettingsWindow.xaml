@@ -1,0 +1,277 @@
+﻿<Window x:Class="Virarth.Gui.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="仮想マシン設定" Width="860" Height="640" MinWidth="720" MinHeight="520"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip"
+        Background="{DynamicResource {x:Static SystemColors.WindowBrushKey}}">
+    <Window.Resources>
+        <!-- One settings page on the right of the device list -->
+        <Style x:Key="DevicePage" TargetType="StackPanel">
+            <Setter Property="Margin" Value="4,0,8,8" />
+        </Style>
+        <!-- Space between the groups of a page -->
+        <Style x:Key="Field" TargetType="TextBlock" BasedOn="{StaticResource FieldLabel}">
+            <Setter Property="Margin" Value="0,18,0,6" />
+        </Style>
+    </Window.Resources>
+
+    <DockPanel Margin="14">
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Content="OK" IsDefault="True" Style="{StaticResource NavButton}" Click="Save_Click" />
+            <Button Content="キャンセル" IsCancel="True" Style="{StaticResource NavButton}" />
+        </StackPanel>
+
+        <TabControl Padding="0" BorderBrush="{StaticResource Line}">
+            <TabItem Header="ハードウェア">
+                <Grid Margin="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="240" />
+                        <ColumnDefinition Width="18" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Device list: icon, device, what it is set to (two lines, so nothing gets cut off) -->
+                    <Border BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="4">
+                        <ListBox x:Name="DeviceList" BorderThickness="0" Background="Transparent"
+                                 ItemContainerStyle="{StaticResource SideItem}"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 SelectionChanged="DeviceList_SelectionChanged">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="28" />
+                                            <ColumnDefinition />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Icon}" FontSize="16" VerticalAlignment="Center" />
+                                        <StackPanel Grid.Column="1">
+                                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                                            <TextBlock Text="{Binding Summary}" FontSize="12" Foreground="{StaticResource Muted}"
+                                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Summary}" />
+                                        </StackPanel>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Border>
+
+                    <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
+                        <Grid>
+                            <!-- メモリ -->
+                            <StackPanel x:Name="MemoryPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="メモリ" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="この仮想マシンに割り当てるメモリです。ホストのメモリから、動いている間だけ使います。"
+                                           Style="{StaticResource PageLead}" />
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBox x:Name="RamBox" Width="90" Padding="2" TextChanged="RamBox_TextChanged" />
+                                    <TextBlock Text=" MB" VerticalAlignment="Center" />
+                                </StackPanel>
+                                <Slider x:Name="RamSlider" Minimum="16" Maximum="2048" TickFrequency="16" IsSnapToTickEnabled="True"
+                                        Margin="0,12,0,0" ValueChanged="RamSlider_ValueChanged" />
+                                <DockPanel>
+                                    <TextBlock Text="16 MB" Style="{StaticResource Hint}" />
+                                    <TextBlock Text="2 GB" Style="{StaticResource Hint}" HorizontalAlignment="Right" />
+                                </DockPanel>
+                                <TextBlock x:Name="RamNote" Style="{StaticResource Hint}" Margin="0,10,0,0" />
+                            </StackPanel>
+
+                            <!-- CPU -->
+                            <StackPanel x:Name="CpuPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="CPU" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="ゲストの Windows から見える CPU のメーカーと型番です。速さは「速さ」で決めます。"
+                                           Style="{StaticResource PageLead}" />
+                                <ComboBox x:Name="CpuBox" SelectedValuePath="Tag" MaxWidth="440" HorizontalAlignment="Stretch"
+                                          SelectionChanged="Field_Changed" />
+                                <TextBlock x:Name="CpuNote" Style="{StaticResource Hint}" />
+                            </StackPanel>
+
+                            <!-- 速さ -->
+                            <StackPanel x:Name="SpeedPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="速さ" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="仮想マシンをどのくらいの速さで、どうやって動かすかです。次に起動したときから変わります。"
+                                           Style="{StaticResource PageLead}" />
+                                <TextBlock Text="CPU の速さ" Style="{StaticResource FieldLabel}" />
+                                <RadioButton x:Name="CpuSpeedNormal" GroupName="cpuspeed" Content="ノーマル — 今の PC の速さで動かす"
+                                             Checked="Accel_Changed" />
+                                <RadioButton x:Name="CpuSpeedPeriod" GroupName="cpuspeed" Margin="0,6,0,0" Checked="Accel_Changed" />
+                                <!-- Text: Presets.PeriodNote (it depends on the preset) -->
+                                <TextBlock x:Name="CpuSpeedNote" Style="{StaticResource Hint}" Margin="20,4,0,0" />
+
+                                <TextBlock Text="動かし方" Style="{StaticResource Field}" />
+                                <RadioButton x:Name="AccelTcg" GroupName="accel" Checked="Accel_Changed"
+                                             Content="エミュレーション — CPU も含めてまるごと再現する（確実。当時並の速さにもできる）" />
+                                <RadioButton x:Name="AccelWhpx" GroupName="accel" Margin="0,6,0,0" Checked="Accel_Changed" />
+                                <!-- Text: AccelWhpxHint (it depends on the preset and the host) -->
+                                <TextBlock x:Name="AccelWhpxHint" Style="{StaticResource Hint}" Margin="20,4,0,0" />
+                                <TextBlock x:Name="AccelWarning" Style="{StaticResource Warn}" Margin="20,4,0,0" Visibility="Collapsed" />
+
+                                <Expander Header="詳しい設定" Margin="0,18,0,0">
+                                    <StackPanel Margin="20,8,0,0">
+                                        <TextBlock Text="時計の進め方（エミュレーションで「ノーマル」のとき）" Style="{StaticResource FieldLabel}" />
+                                        <ComboBox x:Name="SpeedBox" SelectedValuePath="Tag" MaxWidth="440" HorizontalAlignment="Stretch"
+                                                  SelectionChanged="Field_Changed">
+                                            <ComboBoxItem Tag="off" Content="制限なし — いちばん速い（おすすめ）" />
+                                            <ComboBoxItem Tag="auto" Content="命令の数で進める — 時計は正確だが遅い" />
+                                            <ComboBoxItem Tag="3" Content="約 125 MIPS に固定 — 遅い" />
+                                            <ComboBoxItem Tag="4" Content="約 62 MIPS に固定" />
+                                            <ComboBoxItem Tag="5" Content="約 31 MIPS に固定" />
+                                        </ComboBox>
+                                        <TextBlock Style="{StaticResource Hint}"
+                                                   Text="ふつうは「制限なし」のままで大丈夫です。命令の数で進めたり固定したりすると、画面を描くときに特に遅くなります。Windows 95 は、Virarth Tools を入れるまで約 50 MIPS に抑えます（速い CPU で落ちるのを防ぐため）。" />
+                                    </StackPanel>
+                                </Expander>
+                            </StackPanel>
+
+                            <!-- ハードディスク (read only) -->
+                            <StackPanel x:Name="DiskPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="ハードディスク" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="Windows が入っているディスクです。" Style="{StaticResource PageLead}" />
+                                <Border Style="{StaticResource SoftBox}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition />
+                                        </Grid.RowDefinitions>
+                                        <TextBlock Text="容量" Style="{StaticResource Label}" />
+                                        <TextBlock x:Name="DiskSizeText" Grid.Column="1" Text="調べています…" Style="{StaticResource Value}" />
+                                        <TextBlock Grid.Row="1" Text="形式" Style="{StaticResource Label}" />
+                                        <TextBlock x:Name="DiskFormatText" Grid.Row="1" Grid.Column="1" Style="{StaticResource Value}" />
+                                        <TextBlock Grid.Row="2" Text="つなぎ方" Style="{StaticResource Label}" />
+                                        <TextBlock Grid.Row="2" Grid.Column="1" Text="IDE（プライマリ マスター）" Style="{StaticResource Value}" />
+                                        <TextBlock Grid.Row="3" Text="ファイル" Style="{StaticResource Label}" />
+                                        <TextBlock x:Name="DiskPathText" Grid.Row="3" Grid.Column="1" Style="{StaticResource Value}" />
+                                    </Grid>
+                                </Border>
+                                <TextBlock Style="{StaticResource Hint}"
+                                           Text="ディスクの容量はここでは変えられません。使った分だけホストのディスクを使います。" />
+                            </StackPanel>
+
+                            <!-- CD/DVD -->
+                            <StackPanel x:Name="CdPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="CD/DVD" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="CD のイメージ（.iso）を入れておけます。動いている VM の CD は、メニューの「CD に ISO を入れる」で入れ替えられます。"
+                                           Style="{StaticResource PageLead}" />
+                                <RadioButton x:Name="CdEmpty" GroupName="cd" Content="空にする" Checked="Field_Changed" />
+                                <RadioButton x:Name="CdIso" GroupName="cd" Content="ISO イメージを入れる:" Margin="0,6,0,0"
+                                             Checked="Field_Changed" />
+                                <DockPanel Margin="20,6,0,0">
+                                    <Button DockPanel.Dock="Right" Content="参照…" Margin="6,0,0,0" Padding="10,2" Click="BrowseIso_Click" />
+                                    <TextBox x:Name="IsoBox" Padding="2" TextChanged="Field_Changed" />
+                                </DockPanel>
+                                <TextBlock Text="次に起動したときから入ります。" Style="{StaticResource Hint}" Margin="0,10,0,0" />
+                            </StackPanel>
+
+                            <!-- フロッピー -->
+                            <StackPanel x:Name="FloppyPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="フロッピー（A:）" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="1.44MB などのフロッピーのイメージ（.img）を入れておけます。動いている VM のディスクは、メニューの「フロッピーにイメージを入れる」で入れ替えられます。"
+                                           Style="{StaticResource PageLead}" />
+                                <RadioButton x:Name="FloppyEmpty" GroupName="fd" Content="空にする" Checked="Field_Changed" />
+                                <RadioButton x:Name="FloppyImage" GroupName="fd" Content="フロッピー イメージを入れる:" Margin="0,6,0,0"
+                                             Checked="Field_Changed" />
+                                <DockPanel Margin="20,6,0,0">
+                                    <Button DockPanel.Dock="Right" Content="参照…" Margin="6,0,0,0" Padding="10,2" Click="BrowseFloppy_Click" />
+                                    <TextBox x:Name="FloppyBox" Padding="2" TextChanged="Field_Changed" />
+                                </DockPanel>
+                            </StackPanel>
+
+                            <!-- ネットワーク (read only) -->
+                            <StackPanel x:Name="NetPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="ネットワーク" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="ゲストは、ホストのネットワークを借りてインターネットにつながります。"
+                                           Style="{StaticResource PageLead}" />
+                                <Border Style="{StaticResource SoftBox}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition /><RowDefinition />
+                                        </Grid.RowDefinitions>
+                                        <TextBlock Text="アダプター" Style="{StaticResource Label}" />
+                                        <TextBlock x:Name="NicText" Grid.Column="1" Style="{StaticResource Value}" />
+                                        <TextBlock Grid.Row="1" Text="つなぎ方" Style="{StaticResource Label}" />
+                                        <TextBlock Grid.Row="1" Grid.Column="1" Text="NAT（ホストの接続を共有する）" Style="{StaticResource Value}" />
+                                    </Grid>
+                                </Border>
+                                <TextBlock Style="{StaticResource Hint}"
+                                           Text="アダプターは、ゲストに入っているドライバのために、VM を作ったときのまま変えられません。" />
+                            </StackPanel>
+
+                            <!-- サウンド -->
+                            <StackPanel x:Name="SoundPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="サウンド" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="ホストの既定のサウンド デバイスから音が出ます。" Style="{StaticResource PageLead}" />
+                                <CheckBox x:Name="SoundBox" Content="Sound Blaster 16 をつなぐ" Checked="Field_Changed" Unchecked="Field_Changed" />
+                            </StackPanel>
+
+                            <!-- ディスプレイ -->
+                            <StackPanel x:Name="DisplayPanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="ディスプレイ" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="ゲストに見えるビデオカードです。" Style="{StaticResource PageLead}" />
+                                <RadioButton x:Name="VgaCirrus" GroupName="vga" Checked="Field_Changed"
+                                             Content="Cirrus Logic GD5446 — Windows 付属のドライバで動く" />
+                                <RadioButton x:Name="VgaStd" GroupName="vga" Margin="0,6,0,0" Checked="Field_Changed"
+                                             Content="標準 VGA — vmdisp9x ドライバ用（試験的）" />
+                                <TextBlock Text="3D" Style="{StaticResource Field}" />
+                                <CheckBox x:Name="Use3dfxBox" Checked="Use3dfxBox_Changed" Unchecked="Use3dfxBox_Changed"
+                                          Content="3D パススルー（試験的）— ゲームの 3D をホストの GPU で描く" />
+                                <TextBlock Style="{StaticResource Hint}" Margin="20,4,0,0"
+                                           Text="Glide・OpenGL・Direct3D に対応します（qemu-3dfx）。動かないゲームや、表示がおかしくなることがあります（ちゃんとした対応は Virarth 2.0 で）。オンにしたら、Virarth Tools を入れ直してください（3D ドライバ入りの CD になります）。" />
+                            </StackPanel>
+
+                            <!-- 共有フォルダ -->
+                            <StackPanel x:Name="SharePanel" Style="{StaticResource DevicePage}">
+                                <TextBlock Text="共有フォルダ" Style="{StaticResource PanelTitle}" />
+                                <TextBlock Text="ホストのフォルダを、ゲストからネットワークドライブとして使えます。VM を止めているときだけ変えられます。"
+                                           Style="{StaticResource PageLead}" />
+                                <CheckBox x:Name="ShareBox" Content="ホストのフォルダをゲストと共有する"
+                                          Checked="Field_Changed" Unchecked="Field_Changed" />
+                                <DockPanel Margin="20,6,0,0">
+                                    <Button DockPanel.Dock="Right" Content="参照…" Margin="6,0,0,0" Padding="10,2" Click="BrowseShare_Click" />
+                                    <TextBox x:Name="ShareFolderBox" Padding="2" TextChanged="Field_Changed" />
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Hint}" Margin="0,10,0,0"
+                                           Text="ゲストからは \\VIRARTH\（VM の名前）に見え、書いた内容はすぐホストのフォルダに入ります。Virarth Tools が、空いている最後のドライブ文字に自動でつなぎます。" />
+                            </StackPanel>
+                        </Grid>
+                    </ScrollViewer>
+                </Grid>
+            </TabItem>
+
+            <TabItem Header="Virarth Tools">
+                <StackPanel Margin="20,16">
+                    <TextBlock Text="Virarth Tools" Style="{StaticResource PanelTitle}" />
+                    <TextBlock x:Name="ToolsStatus" Style="{StaticResource PageLead}" Text="ゲストに問い合わせています…" />
+                    <StackPanel x:Name="ToolsPanel" IsEnabled="False">
+                        <CheckBox x:Name="ToolsMouse" Content="マウス統合（マウスが VM の画面に閉じ込められない）" />
+                        <CheckBox x:Name="ToolsClip" Content="クリップボードを共有する（テキスト）" Margin="0,8,0,0" />
+                        <CheckBox x:Name="ToolsTime" Content="起動したときに、ゲストの時計をホストの時刻に合わせる" Margin="0,8,0,0" />
+                        <CheckBox x:Name="ToolsIdle" Content="何もしていないときに CPU を休ませる（ホストの CPU を節約する）" Margin="0,8,0,0" />
+                        <TextBlock x:Name="ToolsD3D" Style="{StaticResource Hint}" Margin="0,16,0,0" />
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource Hint}" Margin="0,18,0,0"
+                               Text="設定はゲストの中に保存され、OK を押すとすぐ切り替わります（マウス統合を切るのだけは、ゲストの Windows を再起動してから）。VM が動いていて、Virarth Tools がつながっているときに変えられます。シャットダウン・共有フォルダ・画面の大きさ合わせは、いつも有効です。" />
+                </StackPanel>
+            </TabItem>
+
+            <TabItem Header="オプション">
+                <StackPanel Margin="20,16">
+                    <TextBlock x:Name="NameText" Style="{StaticResource PanelTitle}" />
+                    <TextBlock x:Name="FolderText" Style="{StaticResource PageLead}" />
+                    <TextBlock Text="ゲスト OS" Style="{StaticResource FieldLabel}" />
+                    <ComboBox x:Name="PresetBox" SelectedValuePath="Id" DisplayMemberPath="Name" Width="360"
+                              HorizontalAlignment="Left" SelectionChanged="PresetBox_SelectionChanged" />
+                    <TextBlock x:Name="PresetNote" Style="{StaticResource Hint}"
+                               Text="ゲストの中で Windows をアップグレードしたら（95 → 98 など）、ここも合わせてください。当時並の速さや、OS ごとの調整（Windows 95 の速い CPU 対策、Windows 2000 の MPU-401 など）が新しい OS のものになります。次に起動したときから変わります。" />
+                    <TextBlock Style="{StaticResource Hint}" Margin="0,12,0,0"
+                               Text="ネットワーク・ACPI・画面のハードウェアは、入っているドライバのために VM を作ったときのまま変えられません。" />
+                </StackPanel>
+            </TabItem>
+        </TabControl>
+    </DockPanel>
+</Window>

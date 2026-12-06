@@ -1,0 +1,8 @@
+# The files under QEMU's share folder that package.sh ships: what Virarth's VMs (the pc machine with its presets'
+# devices) load. Everything else there is firmware for other machines or architectures (mostly EDK2, ~300MB).
+# One path per line, relative to share; checked by starting every preset with only these (docs/qemu-integration.md).
+bios-256k.bin           pc machine BIOS (SeaBIOS)
+vgabios-cirrus.bin      -vga cirrus (Windows 95 and later)
+vgabios-stdvga.bin      -vga std (Windows 3.1, and VMs switched to std for the Tools display driver)
+efi-pcnet.rom           pcnet NIC option ROM; QEMU refuses to start a PCI NIC whose ROM is missing
+kvmvapic.bin            VMs with an APIC (NT 4.0, 2000) load it

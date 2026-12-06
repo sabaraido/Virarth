@@ -1,0 +1,15 @@
+XCDROM 2.2 by Jack R. Ellis: ATAPI CD-ROM driver for DOS on the legacy IDE channels (1F0h/170h)
+(GPL-2.0-or-later, see the header of XCDROM.ASM and COPYING)
+
+Source:  XCDROM.ASM, on this disk: the source of this XCDROM.SYS
+Original: xcdrom22.zip, https://sunsite.icm.edu.pl/packages/freedos/dos/cdrom/xcdrom/xcdrom22.zip
+         (sha256 of the zip 16d0b22bb687012bb48e098da2479ff5ee0d9a7643d4cb9ecd73b8502d2b0ddc)
+XCDROM.TXT is the package's README.TXT.
+
+Changed by Virarth (one jump, at DoIO16 in XCDROM.ASM; byte 52Ah of XCDROM.SYS, E7h -> DCh):
+  On "Unit Attention" after a media change the driver retried without asking for the sense data.
+  QEMU's CD drive keeps reporting Unit Attention until it gets a REQUEST SENSE or a reset, so after
+  a CD was swapped the drive stayed "Not ready". The driver now resets the drive before retrying.
+
+The Virarth Tools installer loads it from CONFIG.SYS as DEVICE=C:\VIRARTH\XCDROM.SYS /D:VIRCD001,
+and MSCDEX (part of MS-DOS 6.x) gives the CD a drive letter.

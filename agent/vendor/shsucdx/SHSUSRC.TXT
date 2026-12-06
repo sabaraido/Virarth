@@ -1,0 +1,10 @@
+SHSUCDX 3.09 by Jason Hood (from v1.4b by John H. McCoy): an MSCDEX substitute (CD-ROM redirector).
+
+SHSUCDX.COM is the 386 build from FreeDOS' package, unchanged:
+  https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/repositories/latest/base/shsucdx.zip
+  (BIN\SHSUCDX.COM, SHA-256 9DB5CCD8CB731A731B953A5CA4B04537CBC2D772D392DE4A7EA173080E6D6488)
+Source: https://github.com/adoxa/shsucd (shsucdx.nsm, NASM), also in that package (SOURCE\SHSUCDX).
+License: SHSULIC.TXT (zlib-style). Documentation: SHSUCDX.TXT.
+
+Virarth Tools' INSTALL uses it when the DOS has no MSCDEX: C:\VIRARTH\SHSUCDX.COM /D:VIRCD001 /Q
+in AUTOEXEC.BAT, with XCDROM.SYS as the CD driver.

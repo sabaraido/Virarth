@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Everything the CLI (virarthctl.exe) and the GUI (Virarth.exe) share. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Virarth</RootNamespace>
+    <!-- Clipboard sync with the guest agent uses the Windows Forms clipboard. -->
+    <UseWindowsForms>true</UseWindowsForms>
+  </PropertyGroup>
+
+  <!-- Copied next to every exe that references this library. -->
+  <ItemGroup>
+    <None Include="..\..\LICENSE;..\..\THIRD_PARTY.md" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Guest agent, built by agent\build.ps1; goes on the Virarth Tools CD. -->
+    <None Include="..\..\agent\out\VIRAGT.EXE" Link="tools\VIRAGT.EXE" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\agent\out\VIRAGT.EXE')" />
+    <None Include="..\..\agent\out\VIRHLT.VXD" Link="tools\VIRHLT.VXD" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\agent\out\VIRHLT.VXD')" />
+    <!-- vmdisp9x 2D display driver (MIT, https://github.com/JHRobotics/vmdisp9x), goes on the CD as DISPLAY\. -->
+    <!-- qemu-3dfx guest wrappers (GPL-2.0, https://github.com/kjliew/qemu-3dfx), go on the CD as 3DFX\. -->
+    <None Include="..\..\agent\vendor\qemu-3dfx\*" Link="tools\3dfx\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- wine9x Direct3D -> OpenGL (LGPL-2.1, https://github.com/JHRobotics/wine9x), goes on the qemu-3dfx CD as D3D\. -->
+    <None Include="..\..\agent\vendor\wine9x\*" Link="tools\wine9x\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\agent\vendor\vmdisp9x\*" Link="tools\display\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The MS-DOS / Windows 3.1 Tools floppy: its installer (agent\build.ps1), VBADOS' mouse drivers
+         (GPL-2.0, https://git.javispedro.com/cgit/vbados.git) and XCDROM (GPL-2.0-or-later, FreeDOS archive). -->
+    <None Include="..\..\agent\out\INSTALL.EXE" Link="tools\dos\INSTALL.EXE" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\agent\out\INSTALL.EXE')" />
+    <None Include="..\..\agent\out\VIRAGT16.EXE" Link="tools\dos\VIRAGT16.EXE" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\agent\out\VIRAGT16.EXE')" />
+    <!-- VIRSF.EXE, the DOS shared folder, based on EtherDFS (MIT, http://etherdfs.sourceforge.net): its license on the floppy as VIRSF.TXT -->
+    <None Include="..\..\agent\out\VIRSF.EXE" Link="tools\dos\VIRSF.EXE" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\agent\out\VIRSF.EXE')" />
+    <None Include="..\..\agent\virsf\LICENSE.TXT" Link="tools\dos\VIRSF.TXT" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\agent\vendor\vbados\*;..\..\agent\vendor\xcdrom\*" Link="tools\dos\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- SHSUCDX (zlib-style license, https://github.com/adoxa/shsucd, FreeDOS' build): the MSCDEX substitute for DOSes without MSCDEX. -->
+    <None Include="..\..\agent\vendor\shsucdx\*" Link="tools\dos\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- WINVBE, the Windows 3.1 display driver (GPL-3.0, https://github.com/ages2001/WINVBE), built from
+         agent\vendor\winvbe\src by its build.sh; the floppy carries that source as WVBSRC.ZIP. -->
+    <None Include="..\..\agent\vendor\winvbe\WINVBE.DRV;..\..\agent\vendor\winvbe\WINVBE.386;..\..\agent\vendor\winvbe\WINVBE.TXT;..\..\agent\vendor\winvbe\WVBSRC.ZIP;..\..\agent\vendor\winvbe\GPL3.TXT" Link="tools\dos\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- Virarth's QEMU (qemu-3dfx\build-qemu11.sh, then package.sh), copied to "qemu" next to the exes: that is the
+       only QEMU Virarth runs (Qemu.Dir). Override the folder with -p:VirarthQemuDir=... -->
+  <PropertyGroup>
+    <VirarthQemuDir Condition="'$(VirarthQemuDir)' == ''">$(USERPROFILE)\qemu3dfx-build\dist\qemu</VirarthQemuDir>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('$(VirarthQemuDir)\qemu-system-i386.exe')">
+    <None Include="$(VirarthQemuDir)\**\*" Link="qemu\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+</Project>

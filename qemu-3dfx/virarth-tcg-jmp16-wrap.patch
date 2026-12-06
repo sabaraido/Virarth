@@ -1,0 +1,24 @@
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -2020,6 +2020,7 @@
+     target_ulong mask = -1;
+     target_ulong new_pc = s->pc + diff;
+     target_ulong new_eip = new_pc - s->cs_base;
++    target_ulong unmasked_eip = new_eip;
+ 
+     assert(!s->cc_op_dirty);
+ 
+@@ -2042,8 +2043,12 @@
+          * If we can prove the branch does not leave the page and we have
+          * no extra masking to apply (data16 branch in code32, see above),
+          * then we have also proven that the addition does not wrap.
++         * That proof does not hold when EIP itself wraps (e.g. a 16-bit jmp
++         * from offset 0x04ae back by 0x676 lands at 0xfe38, not 0xfffffe38):
++         * the unmasked target can still be on the same page, so check for it.
+          */
+-        if (!use_goto_tb || !translator_is_same_page(&s->base, new_pc)) {
++        if (!use_goto_tb || !translator_is_same_page(&s->base, new_pc)
++            || unmasked_eip != new_eip) {
+             tcg_gen_andi_tl(cpu_eip, cpu_eip, mask);
+             use_goto_tb = false;
+         }

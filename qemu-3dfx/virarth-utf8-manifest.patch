@@ -1,0 +1,44 @@
+Run every QEMU exe with the UTF-8 code page.
+
+With SDL, QEMU's main() is SDL_main: SDL builds argv from GetCommandLineW as UTF-8. QEMU then opens
+files with the ANSI APIs (CreateFileA in block/file-win32.c), which read the name in the system code
+page (932 on Japanese Windows). A disk under C:\Users\<Japanese name>\ was "not found". The manifest's
+activeCodePage makes the ANSI APIs (and the CRT's argv for exes without SDL, like qemu-img) UTF-8,
+so every path agrees. It replaces MinGW's default manifest (ld keeps the first RT_MANIFEST #1), so it
+repeats what that one declared. Needs Windows 10 1903 or later; older Windows ignores it.
+
+--- a/version.rc
++++ b/version.rc
+@@ -28,3 +28,5 @@
+ }
+
+ IDI_ICON1 ICON "pc-bios/qemu-nsis.ico"
++
++1 24 "virarth-utf8.manifest"
+--- /dev/null
++++ b/virarth-utf8.manifest
+@@ -0,0 +1,24 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
++    <security>
++      <requestedPrivileges>
++        <requestedExecutionLevel level="asInvoker"/>
++      </requestedPrivileges>
++    </security>
++  </trustInfo>
++  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
++    <application>
++      <supportedOS Id="{e2011457-1546-43c5-a5fe-008deee3d3f0}"/>
++      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
++      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
++      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
++      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
++    </application>
++  </compatibility>
++  <application xmlns="urn:schemas-microsoft-com:asm.v3">
++    <windowsSettings>
++      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
++    </windowsSettings>
++  </application>
++</assembly>

@@ -1,0 +1,12 @@
+wine9x: WineD3D (Wine 1.7.55) for Windows 9x (LGPL-2.1, see license.txt and COPYING.LIB)
+
+Source:  https://github.com/JHRobotics/wine9x  (version 1.7.55.45, see version.txt)
+Binary:  wine9x-1.7.55.45-mmx.zip from the project's GitHub releases, unchanged
+         (sha256 of the zip fd5d866affe22b911b0248d00a34f4e4b434f8759be0547d540e2ed409e1246b)
+
+Virarth only ships the files that go next to a game, renamed on the Tools CD:
+  winedd.dll -> DDRAW.DLL   (DirectDraw, Direct3D 7 and earlier)
+  wined8.dll -> D3D8.DLL
+  wined9.dll -> D3D9.DLL
+  wined3d.dll               (turns Direct3D into OpenGL; loads OPENGL32.DLL from the game's folder,
+                             where the qemu-3dfx wrapper passes it to the host GPU)

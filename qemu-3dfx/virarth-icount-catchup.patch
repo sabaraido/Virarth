@@ -1,0 +1,108 @@
+Virarth: -icount shift=N,align=on keeps the guest from running ahead of real time, but a guest that fell
+behind (a host slower than the shift's speed) stayed behind, and everything on the virtual clock ran slow,
+sound included. A late clock is now moved up to real time, as the idle warp does; the shift still caps how
+fast the guest's CPU looks. Virarth's 'period' CPU speed (old DOS programs fail on fast CPUs) uses this.
+
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -56,6 +56,7 @@
+     int64_t diff_clk;
+     int64_t last_cpu_icount;
+     int64_t realtime_clock;
++    int blocks;     /* Virarth: blocks run since the real gap was last looked at (align_clocks) */
+ } SyncClocks;
+ 
+ #if !defined(CONFIG_USER_ONLY)
+@@ -64,6 +65,8 @@
+  * oscillate around 0.
+  */
+ #define VM_CLOCK_ADVANCE 3000000
++/* Virarth: how late the guest may be before its clock is moved up (well inside a sound buffer, ~90 ms). */
++#define VM_CLOCK_LATE 20000000
+ #define THRESHOLD_REDUCE 1.5
+ #define MAX_DELAY_PRINT_RATE 2000000000LL
+ #define MAX_NB_PRINTS 100
+@@ -83,6 +86,20 @@
+     sc->diff_clk += icount_to_ns(sc->last_cpu_icount - cpu_icount);
+     sc->last_cpu_icount = cpu_icount;
+ 
++    /*
++     * Virarth: cpu_exec() may run for 100 ms and more before it returns (the guest runs to its next timer), and a
++     * slow host falls that far behind meanwhile; so look at the real gap every few hundred blocks too, and catch
++     * a late clock up (icount_catch_up) before the sound buffer runs dry.
++     */
++    if (++sc->blocks >= 256) {
++        sc->blocks = 0;
++        sc->diff_clk = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
++        if (sc->diff_clk < -VM_CLOCK_LATE) {
++            icount_catch_up(-sc->diff_clk);
++            sc->diff_clk = 0;
++        }
++    }
++
+     if (sc->diff_clk > VM_CLOCK_ADVANCE) {
+ #ifndef _WIN32
+         struct timespec sleep_delay, rem_delay;
+@@ -106,7 +123,8 @@
+     static int64_t last_realtime_clock;
+     static int nb_prints;
+ 
+-    if (icount_align_option &&
++    /* Virarth: a late clock catches up now (init_delay_params), so only a second or more is worth a word. */
++    if (icount_align_option && sc->diff_clk <= -1000000000LL &&
+         sc->realtime_clock - last_realtime_clock >= MAX_DELAY_PRINT_RATE &&
+         nb_prints < MAX_NB_PRINTS) {
+         if ((-sc->diff_clk / (float)1000000000LL > threshold_delay) ||
+@@ -129,6 +147,11 @@
+     }
+     sc->realtime_clock = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
+     sc->diff_clk = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - sc->realtime_clock;
++    /* Virarth: a guest that fell behind real time catches up instead of staying late (icount_catch_up). */
++    if (sc->diff_clk < -VM_CLOCK_LATE) {
++        icount_catch_up(-sc->diff_clk);
++        sc->diff_clk = 0;
++    }
+     sc->last_cpu_icount
+         = cpu->icount_extra + cpu->neg.icount_decr.u16.low;
+     if (sc->diff_clk < max_delay) {
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -280,6 +280,28 @@
+     }
+ }
+ 
++/*
++ * Virarth: with -icount shift=N,align=on the guest waits when it gets ahead of real time, but nothing helped
++ * when it fell behind (a host slower than the shift's speed): its clock then ran slow for good, and so did
++ * everything on the virtual clock, sound included (stretched and crackling). This moves a late clock up to
++ * real time, the way the idle warp does. The shift still caps how fast the guest's CPU looks.
++ */
++void icount_catch_up(int64_t late_ns)
++{
++    if (late_ns <= 0) {
++        return;
++    }
++    seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                       &timers_state.vm_clock_lock);
++    qatomic_set(&timers_state.qemu_icount_bias,
++                timers_state.qemu_icount_bias + late_ns);
++    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                         &timers_state.vm_clock_lock);
++    if (qemu_clock_expired(QEMU_CLOCK_VIRTUAL)) {
++        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
++    }
++}
++
+ static void icount_timer_cb(void *opaque)
+ {
+     /*
+--- a/include/exec/icount.h
++++ b/include/exec/icount.h
+@@ -72,5 +72,7 @@
+ void icount_start_warp_timer(void);
+ void icount_account_warp_timer(void);
+ void icount_notify_exit(void);
++/* Virarth: move a late virtual clock up to real time (-icount ...,align=on; accel/tcg/cpu-exec.c). */
++void icount_catch_up(int64_t late_ns);
+ 
+ #endif /* EXEC_ICOUNT_H */

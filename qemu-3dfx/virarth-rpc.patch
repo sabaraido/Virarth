@@ -1,0 +1,253 @@
+virarth-rpc: a request/reply mailbox in I/O space (5F0h-5F3h) bridged to a chardev, for DOS programs
+(VIRSF.EXE, the MS-DOS / Windows 3.1 shared folder). See docs/win31-tools-design.md in Virarth.
+
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 23265f6..30b6b02 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -2,6 +2,8 @@ system_ss.add(when: 'CONFIG_APPLESMC', if_true: files('applesmc.c'))
+ system_ss.add(when: 'CONFIG_EDU', if_true: files('edu.c'))
+ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
++# Virarth: request/reply mailbox for DOS programs (virarth-rpc.patch)
++system_ss.add(when: 'CONFIG_ISA_BUS', if_true: files('virarth-rpc.c'))
+ system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))
+ system_ss.add(when: 'CONFIG_PCI_TESTDEV', if_true: files('pci-testdev.c'))
+ system_ss.add(when: 'CONFIG_IOMMU_TESTDEV', if_true: files('iommu-testdev.c'))
+diff --git a/hw/misc/virarth-rpc.c b/hw/misc/virarth-rpc.c
+new file mode 100644
+index 0000000..dcdd25e
+--- /dev/null
++++ b/hw/misc/virarth-rpc.c
+@@ -0,0 +1,231 @@
++/*
++ * virarth-rpc: a request/reply mailbox in I/O space, bridged to a chardev.
++ *
++ * For DOS programs in Virarth's guests, VIRSF.EXE first (the shared folder's network redirector): a TSR
++ * can't use interrupts or DMA safely under Windows 3.1's 386 enhanced mode, but plain port I/O works
++ * anywhere, DOS boxes included (Windows leaves ports no VxD claims alone).
++ *
++ *   base+0  W8    command: 0 = reset (drop the request and the reply), 1 = send the request
++ *   base+1  R8    status: 0 idle, 1 waiting for the host, 2 reply ready, 3 no host connected
++ *                 (a port with no device reads 0xFF, which is how a guest tells there is none)
++ *   base+2  RW16  data: after a reset, the first word written is the request's length in bytes, then the
++ *                 request (padded to whole words). With the status at 2, the first word read is the
++ *                 reply's length, then the reply.
++ *
++ * On the chardev every frame, both ways, is a 32-bit little-endian length and that many bytes. One request
++ * is in flight at a time; the guest polls the status port.
++ *
++ * Copyright (c) 2026 Virarth contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/isa/isa.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "chardev/char-fe.h"
++#include "qemu/module.h"
++#include "qemu/bswap.h"
++#include "qom/object.h"
++
++#define TYPE_VIRARTH_RPC "virarth-rpc"
++OBJECT_DECLARE_SIMPLE_TYPE(VirarthRpcState, VIRARTH_RPC)
++
++#define RPC_MAX 65535
++
++enum { ST_IDLE = 0, ST_BUSY = 1, ST_READY = 2, ST_NOHOST = 3 };
++
++struct VirarthRpcState {
++    ISADevice parent_obj;
++
++    uint32_t iobase;
++    CharFrontend chr;
++    MemoryRegion io;
++    bool connected;
++    uint8_t status;
++
++    uint8_t req[RPC_MAX + 1];
++    uint32_t req_len, req_fill;
++    bool have_len;
++
++    uint8_t rep[2 + RPC_MAX + 1];           /* the reply as the guest reads it: length word first */
++    uint32_t rep_total, rep_pos;
++
++    uint8_t rx[4 + RPC_MAX];                /* a frame from the host as it arrives */
++    uint32_t rx_fill;
++};
++
++static void rpc_reset(VirarthRpcState *s)
++{
++    s->status = ST_IDLE;
++    s->have_len = false;
++    s->req_len = s->req_fill = 0;
++    s->rep_total = s->rep_pos = 0;
++}
++
++static void rpc_send(VirarthRpcState *s)
++{
++    uint8_t hdr[4];
++
++    if (!s->have_len) {
++        return;
++    }
++    if (!s->connected) {
++        s->status = ST_NOHOST;
++        return;
++    }
++    stl_le_p(hdr, s->req_len);
++    s->rx_fill = 0;
++    s->status = ST_BUSY;
++    if (qemu_chr_fe_write_all(&s->chr, hdr, 4) != 4 ||
++        qemu_chr_fe_write_all(&s->chr, s->req, s->req_len) != (int)s->req_len) {
++        s->status = ST_NOHOST;
++    }
++}
++
++static uint64_t rpc_read(void *opaque, hwaddr addr, unsigned size)
++{
++    VirarthRpcState *s = opaque;
++    uint64_t v = 0;
++
++    switch (addr) {
++    case 1:
++        return s->status;
++    case 2:
++        if (s->status != ST_READY) {
++            return 0;
++        }
++        for (unsigned i = 0; i < size; i++) {
++            if (s->rep_pos < s->rep_total) {
++                v |= (uint64_t)s->rep[s->rep_pos] << (8 * i);
++            }
++            s->rep_pos++;
++        }
++        return v;
++    }
++    return 0;
++}
++
++static void rpc_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    VirarthRpcState *s = opaque;
++
++    switch (addr) {
++    case 0:
++        if (val == 0) {
++            rpc_reset(s);
++        } else if (val == 1 && s->status != ST_BUSY) {
++            rpc_send(s);
++        }
++        break;
++    case 2:
++        if (!s->have_len) {
++            s->req_len = MIN(val & 0xffff, RPC_MAX);
++            s->req_fill = 0;
++            s->have_len = true;
++            break;
++        }
++        for (unsigned i = 0; i < size; i++) {
++            if (s->req_fill < s->req_len) {
++                s->req[s->req_fill++] = (val >> (8 * i)) & 0xff;
++            }
++        }
++        break;
++    }
++}
++
++static const MemoryRegionOps rpc_ops = {
++    .read = rpc_read,
++    .write = rpc_write,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 2,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 2,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static int rpc_can_receive(void *opaque)
++{
++    VirarthRpcState *s = opaque;
++    return sizeof(s->rx) - s->rx_fill;
++}
++
++static void rpc_receive(void *opaque, const uint8_t *buf, int size)
++{
++    VirarthRpcState *s = opaque;
++
++    while (size > 0) {
++        uint32_t need = s->rx_fill < 4 ? 4 : 4 + MIN(ldl_le_p(s->rx), RPC_MAX);
++        uint32_t n = MIN((uint32_t)size, need - s->rx_fill);
++
++        memcpy(s->rx + s->rx_fill, buf, n);
++        s->rx_fill += n;
++        buf += n;
++        size -= n;
++        if (s->rx_fill >= 4 && s->rx_fill == 4 + MIN(ldl_le_p(s->rx), RPC_MAX)) {
++            uint32_t len = s->rx_fill - 4;
++            if (s->status == ST_BUSY) {     /* an answer nobody waits for is dropped */
++                stw_le_p(s->rep, len);
++                memcpy(s->rep + 2, s->rx + 4, len);
++                s->rep_total = 2 + len;
++                s->rep_pos = 0;
++                s->status = ST_READY;
++            }
++            s->rx_fill = 0;
++        }
++    }
++}
++
++static void rpc_event(void *opaque, QEMUChrEvent event)
++{
++    VirarthRpcState *s = opaque;
++
++    if (event == CHR_EVENT_OPENED) {
++        s->connected = true;
++    } else if (event == CHR_EVENT_CLOSED) {
++        s->connected = false;
++        s->rx_fill = 0;
++        if (s->status == ST_BUSY) {
++            s->status = ST_NOHOST;
++        }
++    }
++}
++
++static void rpc_realize(DeviceState *d, Error **errp)
++{
++    ISADevice *dev = ISA_DEVICE(d);
++    VirarthRpcState *s = VIRARTH_RPC(d);
++
++    rpc_reset(s);
++    memory_region_init_io(&s->io, OBJECT(dev), &rpc_ops, s, TYPE_VIRARTH_RPC, 4);
++    memory_region_add_subregion(isa_address_space_io(dev), s->iobase, &s->io);
++    qemu_chr_fe_set_handlers(&s->chr, rpc_can_receive, rpc_receive, rpc_event, NULL, s, NULL, true);
++}
++
++static const Property rpc_properties[] = {
++    DEFINE_PROP_UINT32("iobase", VirarthRpcState, iobase, 0x5f0),
++    DEFINE_PROP_CHR("chardev", VirarthRpcState, chr),
++};
++
++static void rpc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = rpc_realize;
++    device_class_set_props(dc, rpc_properties);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo rpc_info = {
++    .name          = TYPE_VIRARTH_RPC,
++    .parent        = TYPE_ISA_DEVICE,
++    .instance_size = sizeof(VirarthRpcState),
++    .class_init    = rpc_class_init,
++};
++
++static void rpc_register_types(void)
++{
++    type_register_static(&rpc_info);
++}
++
++type_init(rpc_register_types)
