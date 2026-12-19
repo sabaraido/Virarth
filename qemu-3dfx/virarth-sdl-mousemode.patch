@@ -1,0 +1,38 @@
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -33,6 +33,8 @@
+ #include "system/runstate.h"
+ #include "system/runstate-action.h"
+ #include "system/system.h"
++#include "qemu/aio.h"
++#include "qemu/main-loop.h"
+ #include "qemu/log.h"
+ #include "qemu-main.h"
+ 
+@@ -370,7 +372,7 @@
+     }
+ }
+ 
+-static void sdl_mouse_mode_change(Notifier *notify, void *data)
++static void sdl_mouse_mode_change_bh(void *opaque)
+ {
+     if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
+         if (!absolute_enabled) {
+@@ -386,6 +388,17 @@
+     }
+ }
+ 
++/*
++ * Virarth: the mouse mode changes when a guest starts or stops using an absolute mouse, which a device notices in a
++ * vCPU thread (a USB tablet reset at a reboot, vmmouse switched off). SDL's window calls from that thread send
++ * messages to the window's own thread, QEMU's main loop, which waits for the lock the vCPU thread holds: both hung
++ * (Windows 2000 at shut-down in Virarth's window). The SDL side runs in the main loop instead.
++ */
++static void sdl_mouse_mode_change(Notifier *notify, void *data)
++{
++    aio_bh_schedule_oneshot(qemu_get_aio_context(), sdl_mouse_mode_change_bh, NULL);
++}
++
+ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
+                                  int x, int y, int state)
+ {

@@ -10,10 +10,47 @@ public static class Tools
     public static string IsoPath(bool with3dfx) =>
         Path.Combine(VmStore.Home, "tools", with3dfx ? "virarth-tools-3dfx.iso" : "virarth-tools.iso");
 
-    /// <param name="with3dfx">Adds the qemu-3dfx guest drivers (3DFX\), which the installer then puts
-    /// in place. Only for VMs with 3D pass-through on (VmConfig.Passthrough3d); the others keep the guest's own
-    /// Glide and OpenGL DLLs.</param>
+    /// <summary>Whether path is one of the Tools CDs BuildIso writes.</summary>
+    public static bool IsToolsIso(string path)
+    {
+        var full = Path.GetFullPath(path);
+        return string.Equals(Path.GetDirectoryName(full), Path.GetDirectoryName(IsoPath(false)), StringComparison.OrdinalIgnoreCase)
+            && Path.GetFileName(full).StartsWith("virarth-tools", StringComparison.OrdinalIgnoreCase)
+            && full.EndsWith(".iso", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Returns IsoPath, or IsoPath with "-2", "-3"... when a running VM holds the old CD open.</summary>
     public static string BuildIso(bool with3dfx)
+    {
+        // The last CD is used again while the Tools files are the same (IMAPI takes seconds).
+        var stamp = IsoPath(with3dfx) + ".stamp";
+        var key = StampKey(with3dfx);
+        try
+        {
+            if (File.ReadAllLines(stamp) is [var k, var last] && k == key && File.Exists(last)) return last;
+        }
+        catch (IOException) { }
+        var built = Build(with3dfx);
+        try { File.WriteAllLines(stamp, [key, built]); }
+        catch (IOException) { }
+        return built;
+    }
+
+    static string StampKey(bool with3dfx)
+    {
+        var tools = Path.Combine(AppContext.BaseDirectory, "tools");
+        var files = Directory.Exists(tools) ? Directory.GetFiles(tools, "*", SearchOption.AllDirectories) : [];
+        long newest = Environment.ProcessPath is { } exe ? File.GetLastWriteTimeUtc(exe).Ticks : 0, size = 0;
+        foreach (var f in files)
+        {
+            var info = new FileInfo(f);
+            newest = Math.Max(newest, info.LastWriteTimeUtc.Ticks);
+            size += info.Length;
+        }
+        return $"{AgentBridge.ToolsRelease}|{with3dfx}|{files.Length}|{size}|{newest}";
+    }
+
+    static string Build(bool with3dfx)
     {
         var agent = Path.Combine(AppContext.BaseDirectory, "tools", "VIRAGT.EXE");
         if (!File.Exists(agent))
@@ -22,23 +59,25 @@ public static class Tools
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         var stage = Path.Combine(Path.GetTempPath(), $"virarth-tools-{Environment.ProcessId}");
         Directory.CreateDirectory(stage);
+        string written;
         try
         {
             File.Copy(agent, Path.Combine(stage, "VIRAGT.EXE"), true);
             // Optional: lets the agent halt the CPU when the guest is idle.
             var vxd = Path.Combine(AppContext.BaseDirectory, "tools", "VIRHLT.VXD");
             if (File.Exists(vxd)) File.Copy(vxd, Path.Combine(stage, "VIRHLT.VXD"), true);
-            // Display driver for -vga std, installed by hand from DISPLAY\ (not verified end to end yet).
+            // vmdisp9x: the Windows 9x display driver for -vga std.
             CopyFolder("display", "DISPLAY");
+            // Virarth VGA: the NT 4.0 / 2000 / XP display driver for -vga std.
+            CopyFolder("virvga", "VIRVGA");
             if (with3dfx)
             {
                 CopyFolder("3dfx", "3DFX");
                 CopyD3D();
             }
 
-            // wine9x under the names games load, with the qemu-3dfx OPENGL32.DLL it draws through:
-            // the installer parks the DLLs in VIRARTH\D3D for the user to copy next to a game, and when chosen in
-            // its setup window also puts D3D8, D3D9, WINED3D and OPENGL32 in SYSTEM (DDRAW stays Windows' own).
+            // wine9x under the names games load, with qemu-3dfx's OPENGL32.DLL; the installer parks them in VIRARTH\D3D
+            // and optionally puts them in SYSTEM (DDRAW stays Windows' own).
             void CopyD3D()
             {
                 var src = Path.Combine(AppContext.BaseDirectory, "tools", "wine9x");
@@ -79,8 +118,9 @@ public static class Tools
                   - ホストから virarthctl shutdown で正常にシャットダウン
                   - 何もしていないときにCPUを休ませる（VIRHLT.VXD）
                   - マウス統合（VM の画面にマウスが閉じ込められない）
-                  - 画面ドライバ vmdisp9x（DISPLAY フォルダ。VGA が std のときに、デバイス マネージャの
-                    「ドライバの更新」でこのフォルダを指定する。試験的。MIT ライセンス、JHRobotics 作）
+                  - 画面ドライバ vmdisp9x（Windows 95/98/Me。DISPLAY フォルダ。MIT ライセンス、JHRobotics 作）
+                    インストールの画面で「Faster display driver ...」を選ぶと（最初は選ばれている）、Virarth が
+                    VM の画面を標準 VGA に切り替え、Windows がこのドライバを入れる（動画やゲームがなめらかになる）
                 {3DFX}
                 新しい版を入れるときも、このCDを開くだけで上書きされます。
 
@@ -107,7 +147,9 @@ public static class Tools
 
             var iso = IsoPath(with3dfx);
             Directory.CreateDirectory(Path.GetDirectoryName(iso)!);
-            WriteIso(stage, iso);
+            var temp = $"{iso}.{Environment.ProcessId}.tmp";
+            WriteIso(stage, temp);
+            written = PutInPlace(temp, iso);
         }
         finally
         {
@@ -117,17 +159,51 @@ public static class Tools
             try { Directory.Delete(stage, true); }
             catch (IOException) { }
         }
-        return IsoPath(with3dfx);
+        return written;
+    }
+
+    /// <summary>Moves the new CD at temp to iso, or to the first of iso-2, iso-3... that no running VM has open; the
+    /// copies no VM uses any more are deleted.</summary>
+    static string PutInPlace(string temp, string iso)
+    {
+        var dir = Path.GetDirectoryName(iso)!;
+        var stem = Path.GetFileNameWithoutExtension(iso);
+        string? placed = null;
+        try
+        {
+            for (var n = 1; n <= 20 && placed is null; n++)
+            {
+                var target = n == 1 ? iso : Path.Combine(dir, $"{stem}-{n}.iso");
+                try
+                {
+                    File.Move(temp, target, true);
+                    placed = target;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+            if (placed is null)
+                throw new VirarthException($"The Virarth Tools CD can't be written in {dir}: other VMs have all its copies in their CD drives. Eject them there and try again.");
+        }
+        finally
+        {
+            try { File.Delete(temp); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        // The copies of earlier runs that no VM has open go (a VM that still has one keeps it: deleting fails).
+        for (var n = 2; n <= 20; n++)
+        {
+            var old = Path.Combine(dir, $"{stem}-{n}.iso");
+            if (old == placed || !File.Exists(old)) continue;
+            try { File.Delete(old); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return placed;
     }
 
     /// <summary>The Tools for MS-DOS and Windows 3.1 come on a floppy: DOS can't read a CD before they are installed.</summary>
     public static string FloppyPath => Path.Combine(VmStore.Home, "tools", "virarth-tools-dos.img");
 
-    /// <summary>
-    /// Builds the MS-DOS / Windows 3.1 Tools floppy: INSTALL.EXE (agent\dosinst.c) with VBADOS' mouse drivers
-    /// (VBMOUSE.EXE for DOS, VBMOUSE.DRV for Windows 3.1; mouse integration through vmmouse) and the
-    /// XCDROM.SYS CD driver.
-    /// </summary>
+    /// <summary>Builds the MS-DOS / Windows 3.1 Tools floppy: INSTALL.EXE, VBADOS' mouse drivers and XCDROM.SYS.</summary>
     public static string BuildFloppy()
     {
         var src = Path.Combine(AppContext.BaseDirectory, "tools", "dos");

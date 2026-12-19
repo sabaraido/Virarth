@@ -2,13 +2,8 @@ using System.Runtime.Intrinsics.X86;
 
 namespace Virarth;
 
-/// <summary>
-/// A real CPU the guest can be shown: a QEMU base model plus CPUID overrides (vendor, family/model/stepping,
-/// brand string, feature flags), so the guest sees the same chip on every host.
-/// </summary>
-/// <param name="Id">Stored in vm.json as Cpu. The ids of the plain QEMU models (486, pentium, ...) are the values
-/// VMs had before the choice existed, so they keep the exact same CPU.</param>
-/// <param name="Generation">4 = 486, 5 = Pentium class, 6 = P6 class; the OS minimums compare against it.</param>
+/// <summary>A real CPU shown to the guest: a QEMU base model plus CPUID overrides.</summary>
+/// <param name="Generation">4 = 486, 5 = Pentium class, 6 = P6 class.</param>
 public sealed record CpuModel(string Id, string Name, string Vendor, int Generation, string QemuArg, string Features);
 
 public static class CpuModels
@@ -27,6 +22,8 @@ public static class CpuModels
         new("pentium2", "Intel Pentium II", "GenuineIntel", 6, "pentium2", "MMX"),
         new("pentium3", "Intel Pentium III", "GenuineIntel", 6, "pentium3", "MMX, SSE"),
         new("athlon", "AMD Athlon", "AuthenticAMD", 6, "athlon,model-id=AMD Athlon(tm) Processor", "MMX, 3DNow!, SSE"),
+        // QEMU's core2duo: family 6 model 15 (Merom/Conroe).
+        new("core2duo", "Intel Core 2 Duo", "GenuineIntel", 6, "core2duo", "MMX, SSE, SSE2, SSE3, SSSE3"),
     ];
 
     public static CpuModel? Find(string id) =>
@@ -37,8 +34,7 @@ public static class CpuModels
 
     public static string Describe(string id) => Find(id)?.Name ?? id;
 
-    /// <summary>The oldest CPU generation the preset's Windows installs on.</summary>
-    public static int MinGeneration(string preset) => preset is "winme" or "win2000" ? 5 : 4;
+    public static int MinGeneration(string preset) => preset is "winme" or "win2000" or "winxp" ? 5 : 4;
 
     /// <summary>The host CPU's vendor string; under WHPX the guest gets this one whatever -cpu says.</summary>
     public static string? HostVendor()

@@ -1,0 +1,58 @@
+Virarth: Windows 2000's SB16 driver ends a sound by masking its DMA channel without halting the DSP. The voice
+stayed active with nothing to play: DirectSound looped the end of every sound until the next one, and since the
+mixer waits for every active voice, CD audio (ide-cd audiodev) stalled (CD Player stuck at 00:00) or crackled.
+The voice now goes off after 60 ms without a DMA request and back on with the next one. Applies after
+virarth-sb16-dma-pace.patch.
+
+--- a/hw/audio/sb16.c	2026-12-10 19:34:41.370358000 +0900
++++ b/hw/audio/sb16.c	2026-12-10 19:34:41.411347300 +0900
+@@ -108,6 +108,9 @@
+     /* Virarth: DMA pacing (see SB_read_DMA). Not migrated: pacing restarts after a load. */
+     int64_t pace_ns;
+     int64_t pace_credit;    /* bytes the DMA may still move, times NANOSECONDS_PER_SECOND */
++    /* Virarth: the DMA stopped feeding the card (see SB_audio_callback). Not migrated. */
++    int64_t dma_seen_ns;
++    bool voice_idle;
+     SWVoiceOut *voice;
+ 
+     QEMUTimer *aux_ts;
+@@ -188,6 +191,8 @@
+     IsaDma *isa_dma = s->use_hdma ? s->isa_hdma : s->isa_dma;
+     IsaDmaClass *k = ISADMA_GET_CLASS(isa_dma);
+     s->dma_running = hold;
++    s->voice_idle = false;
++    s->dma_seen_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+ 
+     ldebug("hold %d high %d dma %d", hold, s->use_hdma, dma);
+ 
+@@ -1234,6 +1239,12 @@
+         s->left_till_irq = s->block_size;
+     }
+ 
++    s->dma_seen_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    if (s->voice_idle && s->voice) {
++        s->voice_idle = false;
++        audio_be_set_active_out(s->audio_be, s->voice, 1);
++    }
++
+     if (s->voice) {
+         free = s->audio_free & ~s->align;
+         if ((free <= 0) || !dma_len) {
+@@ -1320,6 +1331,17 @@
+ {
+     SB16State *s = opaque;
+     s->audio_free = free;
++    /*
++     * Virarth: Windows 2000's SB16 driver ends a sound by masking its DMA channel, without halting the DSP. The
++     * voice stayed active with nothing to play, the host's audio kept running dry, and DirectSound looped the
++     * last ~50 ms of every sound until the next one began. When the DMA hasn't asked for data for a while, the
++     * voice is switched off (DirectSound stops); the next DMA transfer switches it on again (SB_read_DMA).
++     */
++    if (s->dma_running && !s->voice_idle && s->voice &&
++        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - s->dma_seen_ns > 60 * SCALE_MS) {
++        s->voice_idle = true;
++        audio_be_set_active_out(s->audio_be, s->voice, 0);
++    }
+ }
+ 
+ static int sb16_post_load (void *opaque, int version_id)

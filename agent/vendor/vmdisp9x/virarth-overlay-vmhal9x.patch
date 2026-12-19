@@ -1,0 +1,558 @@
+diff --git a/Makefile b/Makefile
+index 9c54dc5..906f7fc 100644
+--- a/Makefile
++++ b/Makefile
+@@ -99,7 +99,7 @@ NOCRT_OBJS = nocrt/nocrt.c.o nocrt/nocrt_math.c.o nocrt/nocrt_math_calc.c.o \
+ 
+ VMHAL9X_OBJS = $(NOCRT_OBJS) nocrt/nocrt_dll.c.o vmhal9x.c.o ddraw.c.o 3d_accel.c.o flip32.c.o \
+   blt32.c.o rop3.c.o transblt.c.o debug.c.o dump.c.o fill.c.o memory.c.o \
+-  hotpatch.c.o wine.c.o vmhal9x.res
++  hotpatch.c.o wine.c.o overlay.c.o vmhal9x.res
+ 
+ VMDISP9X_OBJS = $(NOCRT_OBJS) nocrt/nocrt_dll.c.o vmdisp9x.c.o regex/re.c.o vmsetup.c.o vmdisp9x.res
+ 
+diff --git a/blt32.c b/blt32.c
+index d105c42..1ccab7d 100644
+--- a/blt32.c
++++ b/blt32.c
+@@ -85,6 +85,18 @@ DDENTRY_FPUSAVE(Blt32, LPDDHAL_BLTDATA, pbd)
+ 		return DDHAL_DRIVER_NOTHANDLED;
+ 	}
+ 
++	if(dstx->ddsCaps.dwCaps & DDSCAPS_OVERLAY)
++	{
++		/* Virarth overlay: YUV video memory the host shows, never touched by Mesa */
++		if((dwFlags & DDBLT_COLORFILL) && (dst->ddpfSurface.dwFlags & DDPF_FOURCC))
++		{
++			OverlayFill(dst, &pbd->rDest, pbd->bltFX.dwFillColor);
++			pbd->ddRVal = DD_OK;
++			return DDHAL_DRIVER_HANDLED;
++		}
++		return DDHAL_DRIVER_NOTHANDLED;
++	}
++
+ 	isInFront = IsInFront(ddhal, (void*)dst->fpVidMem);
+ 
+ 	/* remove cursor before blit */
+diff --git a/ddraw.c b/ddraw.c
+index bae78ca..f8ac6bf 100644
+--- a/ddraw.c
++++ b/ddraw.c
+@@ -70,6 +70,13 @@ DDENTRY(CanCreateSurface32, LPDDHAL_CANCREATESURFACEDATA, pccsd)
+ 		return DDHAL_DRIVER_HANDLED;
+ 	}
+ */
++	if(pccsd->lpDDSurfaceDesc->ddsCaps.dwCaps & DDSCAPS_OVERLAY)
++	{
++		/* Virarth overlay: YUY2 / UYVY / YV12 / I420 / IYUV (overlay.c) */
++		pccsd->ddRVal = OverlayFormatOK(&pccsd->lpDDSurfaceDesc->ddpfPixelFormat) ? DD_OK : DDERR_INVALIDPIXELFORMAT;
++		return DDHAL_DRIVER_HANDLED;
++	}
++
+ 	if(!pccsd->bIsDifferentPixelFormat)
+ 	{
+ 		pccsd->ddRVal = DD_OK;
+@@ -98,6 +105,8 @@ static DWORD CreateOneSurface(LPDDRAWI_DIRECTDRAW_GBL dd, LPDDRAWI_DDRAWSURFACE_
+ 	VMHAL_enviroment_t *env = GlobalVMHALenv();
+ 	DDPIXELFORMAT *fmt = &desc->ddpfPixelFormat;
+ 	BOOL is_primary = (desc->ddsCaps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP)) == 0 ? FALSE : TRUE;
++	BOOL is_overlay = (desc->ddsCaps.dwCaps & DDSCAPS_OVERLAY) ? TRUE : FALSE;
++	if(is_overlay) is_primary = FALSE; /* Virarth overlay: flip chains of overlays are offscreen VRAM */
+ 
+ 	/* JH: when allocating primary, fmt->dwFlags is not valid, also is important allocate primary
+ 	 * surface everytime by runtime! (vidmem=DDHAL_PLEASEALLOC_BLOCKSIZE)
+@@ -128,7 +137,7 @@ static DWORD CreateOneSurface(LPDDRAWI_DIRECTDRAW_GBL dd, LPDDRAWI_DDRAWSURFACE_
+ 
+ 		TOPIC("ALLOC", "FourCC(%08X) %d x %d = %d", fmt->dwFourCC, lpSurf->lpGbl->wWidth, lpSurf->lpGbl->wHeight, lpSurf->lpGbl->dwBlockSizeX);
+ 
+-		if(!hal_valloc(dd, lpSurf, env->sysmem, FALSE))
++		if(!hal_valloc(dd, lpSurf, is_overlay ? FALSE : env->sysmem, FALSE))
+ 		{
+ 			WARN("DDERR_OUTOFVIDEOMEMORY");
+ 			return DDERR_OUTOFMEMORY;
+@@ -240,7 +249,7 @@ DDENTRY_FPUSAVE(CreateSurface32, LPDDHAL_CREATESURFACEDATA, pcsd)
+ 
+ #ifdef D3DHAL
+ 	if(pcsd->lpDDSurfaceDesc->ddsCaps.dwCaps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_FLIP |
+-		DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER | DDSCAPS_PRIMARYSURFACE | DDSCAPS_OFFSCREENPLAIN))
++		DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER | DDSCAPS_PRIMARYSURFACE | DDSCAPS_OFFSCREENPLAIN | DDSCAPS_OVERLAY))
+ 	{
+ 		LPDDRAWI_DDRAWSURFACE_LCL *lplpSList = pcsd->lplpSList;
+ 		int i;
+@@ -315,6 +324,11 @@ DDENTRY_FPUSAVE(DestroySurface32, LPDDHAL_DESTROYSURFACEDATA, lpd)
+ 	SurfaceDelete(lpd->lpDDSurface->dwReserved1);
+ 	
+ 	BOOL is_primary = (lpd->lpDDSurface->ddsCaps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP)) == 0 ? FALSE : TRUE;
++	if(lpd->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY)
++	{
++		OverlaySurfaceDestroyed(lpd->lpDDSurface);
++		is_primary = FALSE;
++	}
+ 	if(!is_primary)
+ 	{
+ 		hal_vfree(lpd->lpDD, lpd->lpDDSurface);
+@@ -391,6 +405,11 @@ DDENTRY_FPUSAVE(WaitForVerticalBlank32, LPDDHAL_WAITFORVERTICALBLANKDATA, pwd)
+ 
+ DDENTRY_FPUSAVE(Lock32, LPDDHAL_LOCKDATA, pld)
+ {
++	if(pld->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY)
++	{
++		/* Virarth overlay: plain VRAM shown by the host, nothing to sync with Mesa */
++		return DDHAL_DRIVER_NOTHANDLED;
++	}
+ 	TRACE_ENTRY
+ 	
+ 	VMDAHAL_t *ddhal = GetHAL(pld->lpDD);
+@@ -448,6 +467,10 @@ DDENTRY_FPUSAVE(Lock32, LPDDHAL_LOCKDATA, pld)
+ 
+ DDENTRY_FPUSAVE(Unlock32, LPDDHAL_UNLOCKDATA, pld)
+ {
++	if(pld->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY)
++	{
++		return DDHAL_DRIVER_NOTHANDLED;
++	}
+ 	TRACE_ENTRY
+ 	VMDAHAL_t *ddhal = GetHAL(pld->lpDD);
+ 		
+diff --git a/flip32.c b/flip32.c
+index ee37691..1475de7 100644
+--- a/flip32.c
++++ b/flip32.c
+@@ -171,6 +171,12 @@ DDENTRY_FPUSAVE(Flip32, LPDDHAL_FLIPDATA, pfd)
+ 	VMDAHAL_t *ddhal = GetHAL(pfd->lpDD);	
+ 	uint64_t flip_time = GetTimeTMS();
+ 
++	/* Virarth overlay: flipping an overlay chain only moves the host overlay's source */
++	if(OverlayFlip(ddhal, pfd))
++	{
++		return DDHAL_DRIVER_HANDLED;
++	}
++
+ 	if(is_flipping)
+ 	{
+ 		pfd->ddRVal = DDERR_WASSTILLDRAWING;
+@@ -255,7 +261,14 @@ DDENTRY_FPUSAVE(GetFlipStatus32, LPDDHAL_GETFLIPSTATUSDATA, pfd)
+ {
+ 	TRACE_ENTRY
+ 	VMDAHAL_t *ddhal = GetHAL(pfd->lpDD);	
+-	
++
++	/* Virarth overlay: an overlay flip only moves the host overlay source, it is done at once */
++	if(pfd->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_OVERLAY)
++	{
++		pfd->ddRVal = DD_OK;
++		return DDHAL_DRIVER_HANDLED;
++	}
++
+ 	if(is_flipping)
+ 	{
+ 		pfd->ddRVal = DDERR_WASSTILLDRAWING;
+diff --git a/overlay.c b/overlay.c
+new file mode 100644
+index 0000000..b73ae8b
+--- /dev/null
++++ b/overlay.c
+@@ -0,0 +1,319 @@
++/******************************************************************************
++ * Virarth YUV overlay for vmhal9x                                            *
++ *                                                                            *
++ * DirectDraw overlay surfaces (YUY2 / UYVY) shown by the host: Virarth's     *
++ * QEMU std VGA has overlay registers (index port 0x5F8, data port 0x5FC,     *
++ * virarth-vga-overlay.patch) and composites the overlay into the picture     *
++ * with scaling, YUV->RGB and a destination color key. Video players that use *
++ * an overlay (Windows Media Player) then skip their own YUV->RGB conversion. *
++ *                                                                            *
++ * Copyright (c) 2026 Virarth contributors, MIT license (same as vmhal9x).    *
++ ******************************************************************************/
++#include <windows.h>
++#include <ddraw.h>
++#include <ddrawi.h>
++#include <stdint.h>
++#include "ddrawi_ddk.h"
++
++#include "vmdahal32.h"
++#include "vmhal9x.h"
++#include "nocrt.h"
++
++#define VOVL_PORT_INDEX 0x5F8
++#define VOVL_PORT_DATA  0x5FC
++#define VOVL_ID         0x31564F56UL /* "VOV1" */
++
++/* registers, see virarth-vga-overlay.patch; writing VOVL_CTRL makes all of them take effect at once */
++#define VOVL_REG_ID         0
++#define VOVL_REG_CTRL       1 /* bit 0 = show, bit 1 = destination color key */
++#define VOVL_REG_FOURCC     2
++#define VOVL_REG_SRC_OFFSET 3 /* VRAM byte offset of the top-left source pixel */
++#define VOVL_REG_SRC_PITCH  4
++#define VOVL_REG_SRC_W      5
++#define VOVL_REG_SRC_H      6
++#define VOVL_REG_DST_X      7 /* signed, screen pixels */
++#define VOVL_REG_DST_Y      8
++#define VOVL_REG_DST_W      9
++#define VOVL_REG_DST_H      10
++#define VOVL_REG_COLORKEY   11 /* raw pixel value of the primary surface */
++#define VOVL_REG_SRC_OFFSET_U 12 /* planar 4:2:0: U plane at the source's top-left, pitch / 2 */
++#define VOVL_REG_SRC_OFFSET_V 13
++#define VOVL_FOURCC_PLANAR  MAKEFOURCC('Y', 'V', '1', '2') /* what the host calls any planar 4:2:0 */
++
++#define VOVL_CTRL_SHOW 1
++#define VOVL_CTRL_KEY  2
++
++#define FOURCC_YUY2 MAKEFOURCC('Y', 'U', 'Y', '2')
++#define FOURCC_UYVY MAKEFOURCC('U', 'Y', 'V', 'Y')
++#define FOURCC_YV12 MAKEFOURCC('Y', 'V', '1', '2') /* Y, then V, then U planes */
++#define FOURCC_I420 MAKEFOURCC('I', '4', '2', '0') /* Y, then U, then V planes */
++#define FOURCC_IYUV MAKEFOURCC('I', 'Y', 'U', 'V')
++
++/* ddrawi.h of mingw only declares the pointer type */
++typedef struct _VOVL_SETOVERLAYPOSITIONDATA
++{
++	LPDDRAWI_DIRECTDRAW_GBL   lpDD;
++	LPDDRAWI_DDRAWSURFACE_LCL lpDDSrcSurface;
++	LPDDRAWI_DDRAWSURFACE_LCL lpDDDestSurface;
++	LONG                      lXPos;
++	LONG                      lYPos;
++	HRESULT                   ddRVal;
++	LPVOID                    SetOverlayPosition;
++} VOVL_SETOVERLAYPOSITIONDATA;
++
++/* the DLL's data is shared by all processes (fixlink -shared), as the overlay hardware is */
++static BOOL  ovl_present = FALSE;
++static LPDDRAWI_DDRAWSURFACE_LCL ovl_shown = NULL; /* front surface of the visible overlay */
++static RECTL ovl_src;
++static RECTL ovl_dst;
++static BOOL  ovl_keyed = FALSE;
++static DWORD ovl_key = 0;
++
++static inline void vovl_out(WORD port, DWORD v)
++{
++	__asm__ volatile ("outl %0, %w1" : : "a"(v), "Nd"(port));
++}
++
++static inline DWORD vovl_in(WORD port)
++{
++	DWORD v;
++	__asm__ volatile ("inl %w1, %0" : "=a"(v) : "Nd"(port));
++	return v;
++}
++
++static void vovl_write(DWORD reg, DWORD val)
++{
++	vovl_out(VOVL_PORT_INDEX, reg);
++	vovl_out(VOVL_PORT_DATA, val);
++}
++
++BOOL OverlayProbe()
++{
++	vovl_out(VOVL_PORT_INDEX, VOVL_REG_ID);
++	ovl_present = (vovl_in(VOVL_PORT_DATA) == VOVL_ID) ? TRUE : FALSE;
++	if(ovl_present)
++	{
++		vovl_write(VOVL_REG_CTRL, 0);
++	}
++	ovl_shown = NULL;
++	return ovl_present;
++}
++
++BOOL OverlayFormatOK(LPDDPIXELFORMAT fmt)
++{
++	if(!ovl_present || fmt == NULL) return FALSE;
++	if((fmt->dwFlags & DDPF_FOURCC) == 0) return FALSE;
++	switch(fmt->dwFourCC)
++	{
++		case FOURCC_YUY2:
++		case FOURCC_UYVY:
++		case FOURCC_YV12:
++		case FOURCC_I420:
++		case FOURCC_IYUV:
++			return TRUE;
++	}
++	return FALSE;
++}
++
++static void OverlayHide()
++{
++	if(ovl_present)
++	{
++		vovl_write(VOVL_REG_CTRL, 0);
++	}
++	ovl_shown = NULL;
++}
++
++/* programs the host overlay from the remembered state, showing the memory at vidmem */
++static BOOL OverlayCommit(VMDAHAL_t *hal, FLATPTR vidmem)
++{
++	LPDDRAWI_DDRAWSURFACE_GBL gbl = ovl_shown->lpGbl;
++	DWORD base = GetOffset(hal, (void*)vidmem);
++	LONG sw = ovl_src.right - ovl_src.left;
++	LONG sh = ovl_src.bottom - ovl_src.top;
++	LONG dw = ovl_dst.right - ovl_dst.left;
++	LONG dh = ovl_dst.bottom - ovl_dst.top;
++
++	if(base == INVALID_OFFSET || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
++		(gbl->ddpfSurface.dwFlags & DDPF_FOURCC) == 0)
++	{
++		vovl_write(VOVL_REG_CTRL, 0);
++		return FALSE;
++	}
++
++	if(gbl->ddpfSurface.dwFourCC == FOURCC_YV12 || gbl->ddpfSurface.dwFourCC == FOURCC_I420 ||
++		gbl->ddpfSurface.dwFourCC == FOURCC_IYUV)
++	{
++		/* planar 4:2:0: Y plane (pitch P, height H), then two chroma planes (P/2, H/2) */
++		DWORD P = gbl->lPitch, H = gbl->wHeight;
++		DWORD c1 = base + P * H, c2 = c1 + (P / 2) * (H / 2);
++		DWORD at = (ovl_src.top / 2) * (P / 2) + ovl_src.left / 2;
++		BOOL yv12 = gbl->ddpfSurface.dwFourCC == FOURCC_YV12;
++		vovl_write(VOVL_REG_FOURCC,       VOVL_FOURCC_PLANAR);
++		vovl_write(VOVL_REG_SRC_OFFSET,   base + ovl_src.top * P + ovl_src.left);
++		vovl_write(VOVL_REG_SRC_OFFSET_U, (yv12 ? c2 : c1) + at);
++		vovl_write(VOVL_REG_SRC_OFFSET_V, (yv12 ? c1 : c2) + at);
++	}
++	else
++	{
++		vovl_write(VOVL_REG_FOURCC,     gbl->ddpfSurface.dwFourCC);
++		vovl_write(VOVL_REG_SRC_OFFSET, base + ovl_src.top * gbl->lPitch + (ovl_src.left & ~1) * 2);
++	}
++	vovl_write(VOVL_REG_SRC_PITCH,  gbl->lPitch);
++	vovl_write(VOVL_REG_SRC_W,      sw);
++	vovl_write(VOVL_REG_SRC_H,      sh);
++	vovl_write(VOVL_REG_DST_X,      ovl_dst.left);
++	vovl_write(VOVL_REG_DST_Y,      ovl_dst.top);
++	vovl_write(VOVL_REG_DST_W,      dw);
++	vovl_write(VOVL_REG_DST_H,      dh);
++	vovl_write(VOVL_REG_COLORKEY,   ovl_key);
++	vovl_write(VOVL_REG_CTRL,       VOVL_CTRL_SHOW | (ovl_keyed ? VOVL_CTRL_KEY : 0));
++	return TRUE;
++}
++
++DDENTRY(UpdateOverlay32, LPDDHAL_UPDATEOVERLAYDATA, puod)
++{
++	VMDAHAL_t *hal = GetHAL(puod->lpDD);
++	LPDDRAWI_DDRAWSURFACE_LCL src = puod->lpDDSrcSurface;
++
++	TOPIC("OVERLAY", "UpdateOverlay flags=0x%X src=%d,%d-%d,%d dst=%d,%d-%d,%d", puod->dwFlags,
++		puod->rSrc.left, puod->rSrc.top, puod->rSrc.right, puod->rSrc.bottom,
++		puod->rDest.left, puod->rDest.top, puod->rDest.right, puod->rDest.bottom);
++
++	if(!ovl_present || hal == NULL)
++	{
++		puod->ddRVal = DDERR_UNSUPPORTED;
++		return DDHAL_DRIVER_HANDLED;
++	}
++
++	if(puod->dwFlags & DDOVER_HIDE)
++	{
++		if(ovl_shown == NULL || ovl_shown == src)
++		{
++			OverlayHide();
++		}
++		puod->ddRVal = DD_OK;
++		return DDHAL_DRIVER_HANDLED;
++	}
++
++	if((puod->dwFlags & DDOVER_SHOW) == 0 && ovl_shown != src)
++	{
++		/* a hidden overlay stays hidden */
++		puod->ddRVal = DD_OK;
++		return DDHAL_DRIVER_HANDLED;
++	}
++
++	if(!OverlayFormatOK(&src->lpGbl->ddpfSurface))
++	{
++		puod->ddRVal = DDERR_INVALIDPIXELFORMAT;
++		return DDHAL_DRIVER_HANDLED;
++	}
++
++	ovl_shown = src;
++	ovl_src = puod->rSrc;
++	ovl_dst = puod->rDest;
++
++	if(puod->dwFlags & DDOVER_KEYDESTOVERRIDE)
++	{
++		ovl_keyed = TRUE;
++		ovl_key = puod->overlayFX.dckDestColorkey.dwColorSpaceLowValue;
++	}
++	else if((puod->dwFlags & DDOVER_KEYDEST) && puod->lpDDDestSurface != NULL)
++	{
++		ovl_keyed = TRUE;
++		ovl_key = puod->lpDDDestSurface->ddckCKDestOverlay.dwColorSpaceLowValue;
++	}
++	else
++	{
++		ovl_keyed = FALSE;
++		ovl_key = 0;
++	}
++
++	OverlayCommit(hal, src->lpGbl->fpVidMem);
++
++	puod->ddRVal = DD_OK;
++	return DDHAL_DRIVER_HANDLED;
++}
++
++/* color fill of an overlay surface: packed formats take the fill as one macropixel (2 pixels),
++   planar ones as Y in bits 0-7, U in 8-15 and V in 16-23 */
++void OverlayFill(LPDDRAWI_DDRAWSURFACE_GBL gbl, RECTL *r, DWORD color)
++{
++	DWORD fcc = gbl->ddpfSurface.dwFourCC;
++	LONG P = gbl->lPitch, H = gbl->wHeight;
++	LONG x0 = r->left, x1 = r->right, y0 = r->top, y1 = r->bottom, x, y;
++	BYTE *base = (BYTE*)gbl->fpVidMem;
++
++	if(x0 < 0) x0 = 0;
++	if(y0 < 0) y0 = 0;
++	if(x1 > (LONG)gbl->wWidth) x1 = gbl->wWidth;
++	if(y1 > H) y1 = H;
++	if(x0 >= x1 || y0 >= y1) return;
++
++	if(fcc == FOURCC_YUY2 || fcc == FOURCC_UYVY)
++	{
++		for(y = y0; y < y1; y++)
++		{
++			DWORD *row = (DWORD*)(base + y * P);
++			for(x = x0 / 2; x < (x1 + 1) / 2; x++) row[x] = color;
++		}
++	}
++	else if(fcc == FOURCC_YV12 || fcc == FOURCC_I420 || fcc == FOURCC_IYUV)
++	{
++		BYTE *c1 = base + P * H, *c2 = c1 + (P / 2) * (H / 2);
++		BYTE *pu = fcc == FOURCC_YV12 ? c2 : c1, *pv = fcc == FOURCC_YV12 ? c1 : c2;
++		for(y = y0; y < y1; y++) memset(base + y * P + x0, color & 0xFF, x1 - x0);
++		for(y = y0 / 2; y < (y1 + 1) / 2; y++)
++		{
++			memset(pu + y * (P / 2) + x0 / 2, (color >> 8) & 0xFF, (x1 + 1) / 2 - x0 / 2);
++			memset(pv + y * (P / 2) + x0 / 2, (color >> 16) & 0xFF, (x1 + 1) / 2 - x0 / 2);
++		}
++	}
++}
++
++DDENTRY(SetOverlayPosition32, LPDDHAL_SETOVERLAYPOSITIONDATA, psopd)
++{
++	VOVL_SETOVERLAYPOSITIONDATA *p = (VOVL_SETOVERLAYPOSITIONDATA*)psopd;
++	VMDAHAL_t *hal = GetHAL(p->lpDD);
++
++	if(ovl_present && hal != NULL && ovl_shown != NULL && p->lpDDSrcSurface == ovl_shown)
++	{
++		LONG w = ovl_dst.right - ovl_dst.left;
++		LONG h = ovl_dst.bottom - ovl_dst.top;
++		ovl_dst.left = p->lXPos;
++		ovl_dst.top = p->lYPos;
++		ovl_dst.right = p->lXPos + w;
++		ovl_dst.bottom = p->lYPos + h;
++		OverlayCommit(hal, ovl_shown->lpGbl->fpVidMem);
++	}
++
++	p->ddRVal = DD_OK;
++	return DDHAL_DRIVER_HANDLED;
++}
++
++/* Flip of an overlay chain: show the target's memory (DirectDraw swaps the memory of the
++   surface objects after this returns, so the visible front surface then owns it) */
++BOOL OverlayFlip(VMDAHAL_t *hal, LPDDHAL_FLIPDATA pfd)
++{
++	if((pfd->lpSurfCurr->ddsCaps.dwCaps & DDSCAPS_OVERLAY) == 0)
++	{
++		return FALSE;
++	}
++
++	if(ovl_present && hal != NULL && ovl_shown != NULL && pfd->lpSurfCurr == ovl_shown)
++	{
++		OverlayCommit(hal, pfd->lpSurfTarg->lpGbl->fpVidMem);
++	}
++
++	pfd->ddRVal = DD_OK;
++	return TRUE;
++}
++
++void OverlaySurfaceDestroyed(LPDDRAWI_DDRAWSURFACE_LCL surf)
++{
++	if(ovl_shown != NULL && (surf == ovl_shown || surf->lpGbl == ovl_shown->lpGbl))
++	{
++		OverlayHide();
++	}
++}
++
+diff --git a/surface.c b/surface.c
+index c54bd26..52b5aeb 100644
+--- a/surface.c
++++ b/surface.c
+@@ -1089,6 +1089,7 @@ DWORD SurfaceDataSize(LPDDRAWI_DDRAWSURFACE_GBL gbl, DWORD *outPitch)
+ 		{
+ 			DWORD blksize = 0;
+ 			BOOL align = TRUE;
++			BOOL planar = FALSE;
+ 			DWORD dx = gbl->wWidth;
+ 			DWORD dy = gbl->wHeight;
+ 			
+@@ -1135,6 +1136,19 @@ DWORD SurfaceDataSize(LPDDRAWI_DDRAWSURFACE_GBL gbl, DWORD *outPitch)
+ 				case D3DFMT_R8G8B8:
+ 					blksize = 3;
+ 					break;
++				case MAKEFOURCC('Y', 'U', 'Y', '2'): /* Virarth overlay */
++				case MAKEFOURCC('U', 'Y', 'V', 'Y'):
++					blksize = 2;
++					dx = (dx + 1) & ~1;
++					break;
++				case MAKEFOURCC('Y', 'V', '1', '2'): /* Virarth overlay: planar 4:2:0, chroma planes after Y */
++				case MAKEFOURCC('I', '4', '2', '0'):
++				case MAKEFOURCC('I', 'Y', 'U', 'V'):
++					blksize = 1;
++					dx = (dx + 1) & ~1;
++					dy = (dy + 1) & ~1;
++					planar = TRUE;
++					break;
+ 				case D3DFMT_R3G3B2:
+ 				case D3DFMT_A8:
+ 				case D3DFMT_L8:
+@@ -1152,7 +1166,7 @@ DWORD SurfaceDataSize(LPDDRAWI_DDRAWSURFACE_GBL gbl, DWORD *outPitch)
+ 				{
+ 					*outPitch = pitch;
+ 				}
+-				return dy * pitch;
++				return planar ? dy * pitch + 2 * (dy / 2) * (pitch / 2) : dy * pitch;
+ 			}
+ 			
+ 			if(outPitch)
+diff --git a/vmhal9x.c b/vmhal9x.c
+index 4fe774b..c7b86bb 100644
+--- a/vmhal9x.c
++++ b/vmhal9x.c
+@@ -392,6 +392,18 @@ DWORD __stdcall DriverInit(LPVOID ptr)
+ 	globalHal->cb32.SetColorKey = SetColorKey32;
+ 	globalHal->cb32.AddAttachedSurface = AddAttachedSurface32;
+ 
++	/* Virarth: YUV overlay when the host's VGA has it (the 16-bit driver advertises overlay caps only then) */
++	if(OverlayProbe())
++	{
++		globalHal->cb32.UpdateOverlay = UpdateOverlay32;
++		globalHal->cb32.SetOverlayPosition = SetOverlayPosition32;
++	}
++	else
++	{
++		globalHal->cb32.UpdateOverlay = NULL;
++		globalHal->cb32.SetOverlayPosition = NULL;
++	}
++
+ 	//globalHal->cb32.DestroyDriver = DestroyDriver32;
+ 	// JH: ^ one important thing, when driver is destroyed, pm16 SetInfo callback mus be set to NULL
+ 	//       and do it from pm16 driver is much more comfortable
+diff --git a/vmhal9x.h b/vmhal9x.h
+index eb00fd6..210dfa9 100644
+--- a/vmhal9x.h
++++ b/vmhal9x.h
+@@ -115,6 +115,15 @@ DDENTRY(AddAttachedSurface32, LPDDHAL_ADDATTACHEDSURFACEDATA, lpAddSurfData);
+ 
+ DDENTRY(DestroyDriver32, LPDDHAL_DESTROYDRIVERDATA, pdstr);
+ 
++/* Virarth YUV overlay (overlay.c) */
++DDENTRY(UpdateOverlay32, LPDDHAL_UPDATEOVERLAYDATA, puod);
++DDENTRY(SetOverlayPosition32, LPDDHAL_SETOVERLAYPOSITIONDATA, psopd);
++BOOL OverlayProbe();
++BOOL OverlayFormatOK(LPDDPIXELFORMAT fmt);
++BOOL OverlayFlip(VMDAHAL_t *hal, LPDDHAL_FLIPDATA pfd);
++void OverlaySurfaceDestroyed(LPDDRAWI_DDRAWSURFACE_LCL surf);
++void OverlayFill(LPDDRAWI_DDRAWSURFACE_GBL gbl, RECTL *r, DWORD color);
++
+ BOOL __stdcall D3DHALCreateDriver(DWORD *lplpGlobal, DWORD *lplpHALCallbacks, LPDDHAL_DDEXEBUFCALLBACKS lpHALExeBufCallbacks, VMDAHAL_D3DCAPS_t *lpHALFlags);
+ 
+ /* FBHDA */

@@ -1,0 +1,56 @@
+diff --git a/dddrv.c b/dddrv.c
+index f62f62c..d5ef32b 100644
+--- a/dddrv.c
++++ b/dddrv.c
+@@ -122,6 +122,9 @@ static DWORD linVMDAHAL = 0;
+ 
+ static LPDDHAL_SETINFO lpDDHAL_SetInfo = NULL;
+ 
++/* Virarth overlay: YUY2, UYVY */
++static DWORD ovlFourCC[5] = {0x32595559UL, 0x59565955UL, 0x32315659UL, 0x30323449UL, 0x56555949UL}; /* YUY2 UYVY YV12 I420 IYUV */
++
+ #pragma code_seg( _INIT )
+ 
+ static BOOL DDGetPtr(VMDAHAL_t __far *__far *pm16ptr, DWORD __far *linear)
+@@ -361,6 +364,28 @@ static void buildDDHALInfo(VMDAHAL_t __far *hal, int modeidx)
+ 	 */
+ 	hal->ddHALInfo.ddCaps.dwNumFourCCCodes = 0;
+ 	hal->ddHALInfo.lpdwFourCC = NULL;
++
++	/*
++	 * Virarth: YUV overlay composited by the host (vmhal9x overlay.c, QEMU virarth-vga-overlay.patch).
++	 * vmhal9x sets UpdateOverlay only when the host's VGA has the overlay registers.
++	 */
++	if(hal->cb32.UpdateOverlay && hda->bpp >= 15)
++	{
++		hal->ddHALInfo.ddCaps.dwCaps |= DDCAPS_OVERLAY | DDCAPS_OVERLAYFOURCC | DDCAPS_OVERLAYSTRETCH |
++		                                DDCAPS_COLORKEY;
++		hal->ddHALInfo.ddCaps.dwCKeyCaps |= DDCKEYCAPS_DESTOVERLAY | DDCKEYCAPS_DESTOVERLAYONEACTIVE;
++		hal->ddHALInfo.ddCaps.dwFXCaps |= DDFXCAPS_OVERLAYSHRINKX | DDFXCAPS_OVERLAYSHRINKXN |
++		                                  DDFXCAPS_OVERLAYSHRINKY | DDFXCAPS_OVERLAYSHRINKYN |
++		                                  DDFXCAPS_OVERLAYSTRETCHX | DDFXCAPS_OVERLAYSTRETCHXN |
++		                                  DDFXCAPS_OVERLAYSTRETCHY | DDFXCAPS_OVERLAYSTRETCHYN;
++		hal->ddHALInfo.ddCaps.ddsCaps.dwCaps |= DDSCAPS_OVERLAY;
++		hal->ddHALInfo.ddCaps.dwMaxVisibleOverlays = 1;
++		hal->ddHALInfo.ddCaps.dwCurrVisibleOverlays = 0;
++		hal->ddHALInfo.ddCaps.dwMinOverlayStretch = 1;     /* 0.001x */
++		hal->ddHALInfo.ddCaps.dwMaxOverlayStretch = 32000; /* 32x */
++		hal->ddHALInfo.ddCaps.dwNumFourCCCodes = 5;
++		hal->ddHALInfo.lpdwFourCC = ovlFourCC;
++	}
+ 	
+ 	/*
+ 	 * mode information
+@@ -533,6 +558,12 @@ BOOL DDCreateDriverObject(int bReset)
+ 		cbDDSurfaceCallbacks.dwFlags |= DDHAL_SURFCB32_ADDATTACHEDSURFACE;
+ 	}
+ 
++	if(hal->cb32.UpdateOverlay)
++	{
++		cbDDSurfaceCallbacks.UpdateOverlay = hal->cb32.UpdateOverlay;
++		cbDDSurfaceCallbacks.dwFlags |= DDHAL_SURFCB32_UPDATEOVERLAY;
++	}
++
+ 	if(hal->cb32.SetOverlayPosition)
+ 	{
+ 		cbDDSurfaceCallbacks.SetOverlayPosition = hal->cb32.SetOverlayPosition;

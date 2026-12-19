@@ -1,0 +1,18 @@
+--- a/accel/whpx/whpx-accel-ops.c	2026-12-09 22:58:56.617191400 +0900
++++ b/accel/whpx/whpx-accel-ops.c	2026-12-09 22:58:56.649427100 +0900
+@@ -93,6 +93,15 @@
+ 
+ static bool whpx_vcpu_thread_is_idle(CPUState *cpu)
+ {
++    /*
++     * Virarth: a halted vCPU with an INIT pending has work to do. The x86
++     * has_work hook does not count INIT, so with QEMU's own APIC
++     * (kernel-irqchip=off) a CPU halted in SeaBIOS slept through the INIT
++     * that Windows sends to start it and took it only with the SIPI after.
++     */
++    if (cpu_test_interrupt(cpu, CPU_INTERRUPT_RESET)) {
++        return false;
++    }
+     return !whpx_irqchip_in_kernel();
+ }
+ 

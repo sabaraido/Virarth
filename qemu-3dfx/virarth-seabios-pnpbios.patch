@@ -1,0 +1,401 @@
+diff -ru '--exclude=out' qemu-11.1.3/roms/seabios/scripts/buildversion.py seabios-virarth/scripts/buildversion.py
+--- a/scripts/buildversion.py	2026-10-29 05:01:52.000000000 +0900
++++ b/scripts/buildversion.py	2026-12-06 12:09:12.051475900 +0900
+@@ -71,7 +71,7 @@
+     success = 0
+     for tool in tools:
+         # Extract first line from "tool --version" output
+-        verstr = check_output("%s --version" % (tool,)).split('\n')[0]
++        verstr = check_output("%s --version" % (tool,)).split('\n')[0].strip()
+         # Check if this tool looks like a binutils program
+         isbinutils = 0
+         if verstr.startswith('GNU '):
+diff -ru '--exclude=out' qemu-11.1.3/roms/seabios/src/fw/mptable.c seabios-virarth/src/fw/mptable.c
+--- a/src/fw/mptable.c	2026-10-29 05:01:52.000000000 +0900
++++ b/src/fw/mptable.c	2026-12-06 12:12:21.893257800 +0900
+@@ -138,7 +138,10 @@
+     int irq0_override = romfile_loadint("etc/irq0-override", 0);
+     for (i = 0; i < 16; i++) {
+         memset(intsrc, 0, sizeof(*intsrc));
+-        if (BUILD_PCI_IRQS & (1 << i))
++        // Virarth: list ISA IRQ 5 too. QEMU's pc gives PCI only IRQ 10 and 11
++        // (9 is the ACPI SCI), and NT 4.0's MPS HAL connects only what the MP
++        // table lists, so its Sound Blaster 16 driver found no free IRQ.
++        if ((BUILD_PCI_IRQS & ~(1 << 5)) & (1 << i))
+             continue;
+         intsrc->type = MPT_TYPE_INTSRC;
+         intsrc->irqtype = 0; /* INT */
+diff -ru '--exclude=out' qemu-11.1.3/roms/seabios/src/pnpbios.c seabios-virarth/src/pnpbios.c
+--- a/src/pnpbios.c	2026-10-29 05:01:52.000000000 +0900
++++ b/src/pnpbios.c	2026-12-06 12:12:03.550132200 +0900
+@@ -3,10 +3,22 @@
+ // Copyright (C) 2008  Kevin O'Connor <kevin@koconnor.net>
+ //
+ // This file may be distributed under the terms of the GNU LGPLv3 license.
++//
++// Virarth: system device nodes (functions 0x00-0x02), so that Windows 9x
++// installed without ACPI finds the PCI bus (PNP0A03) and the motherboard
++// devices through the PnP BIOS.  Without them every function but 0x60
++// returned "not supported", the "Plug and Play BIOS" device failed and no
++// PCI bus (so no PCI IDE, CD-ROM, network or display) showed up.  The node
++// list is only offered when QEMU passes fw_cfg "opt/virarth/pnpbios" = 1, so
++// guests that worked around the old behaviour see no change.
+ 
++#include "biosvar.h" // GET_GLOBAL
+ #include "config.h" // BUILD_BIOS_ADDR
+ #include "farptr.h" // SET_FARVAR
++#include "fw/paravirt.h" // runningOnQEMU
++#include "hw/rtc.h" // rtc_read
+ #include "output.h" // dprintf
++#include "romfile.h" // romfile_loadint
+ #include "std/pnpbios.h" // PNP_SIGNATURE
+ #include "string.h" // checksum
+ #include "util.h" // pnp_init
+@@ -31,6 +43,21 @@
+ char pnp_string[] __aligned(2) VARFSEG = " $PnP";
+ #endif
+ 
++#define PNP_SUCCESS        0x00
++#define PNP_INVALID_HANDLE 0x83
++#define PNP_BAD_PARAMETER  0x84
++
++// The system device nodes, built once at the end of POST (pnp_prepboot)
++// while the f-segment is still writable.  The PnP BIOS is called in real
++// mode and in 16-bit protected mode (Windows 9x, NT's ntdetect), so the call
++// handlers read these through %cs only (GET_GLOBAL) and never load a
++// real-mode segment.
++#define PNP_NODES_SIZE 1024
++u8 PnpNodes[PNP_NODES_SIZE] VARFSEG;
++u16 PnpNodesLen VARFSEG;
++u8 PnpNodeCount VARFSEG;
++u16 PnpNodeMaxSize VARFSEG;
++
+ // BBS - Get Version and Installation Check
+ static u16
+ handle_pnp60(u16 *args)
+@@ -41,6 +68,72 @@
+     return 0;
+ }
+ 
++// 0x00: Get Number of System Device Nodes
++//   (Function, u8 far *NumNodes, u16 far *NodeSize, BiosSelector)
++static u16
++handle_pnp00(u16 *args)
++{
++    u8 count = GET_GLOBAL(PnpNodeCount);
++    if (!count)
++        return FUNCTION_NOT_SUPPORTED;
++    SET_FARVAR(args[2], *(u8*)(u32)args[1], count);
++    SET_FARVAR(args[4], *(u16*)(u32)args[3], GET_GLOBAL(PnpNodeMaxSize));
++    return PNP_SUCCESS;
++}
++
++// Offset of the node with this handle in PnpNodes, or -1.
++static int
++find_node(u8 handle)
++{
++    u16 len = GET_GLOBAL(PnpNodesLen), pos = 0;
++    while (pos < len) {
++        u16 size = GET_GLOBAL(*(u16*)&PnpNodes[pos]);
++        if (GET_GLOBAL(PnpNodes[pos + 2]) == handle)
++            return pos;
++        pos += size;
++    }
++    return -1;
++}
++
++// 0x01: Get System Device Node
++//   (Function, u8 far *Node, struct DEV_NODE far *Buffer, Control, BiosSelector)
++// *Node is the handle to get; on return the next handle, or 0xff after the last.
++static u16
++handle_pnp01(u16 *args)
++{
++    if (!GET_GLOBAL(PnpNodeCount))
++        return FUNCTION_NOT_SUPPORTED;
++    u16 node_off = args[1], node_seg = args[2];
++    u16 buf_off = args[3], buf_seg = args[4];
++    u16 control = args[5];
++    if (!(control & 3))
++        return PNP_BAD_PARAMETER;
++    int pos = find_node(GET_FARVAR(node_seg, *(u8*)(u32)node_off));
++    if (pos < 0)
++        return PNP_INVALID_HANDLE;
++    u16 size = GET_GLOBAL(*(u16*)&PnpNodes[pos]);
++    u16 i;
++    for (i = 0; i < size; i++)
++        SET_FARVAR(buf_seg, *(u8*)(u32)(u16)(buf_off + i)
++                   , GET_GLOBAL(PnpNodes[pos + i]));
++    u8 next = pos + size < GET_GLOBAL(PnpNodesLen)
++        ? GET_GLOBAL(PnpNodes[pos + size + 2]) : 0xff;
++    SET_FARVAR(node_seg, *(u8*)(u32)node_off, next);
++    return PNP_SUCCESS;
++}
++
++// 0x02: Set System Device Node.  Every node is static (attributes: cannot
++// be disabled or configured), so there is nothing to change.
++static u16
++handle_pnp02(u16 *args)
++{
++    if (!GET_GLOBAL(PnpNodeCount))
++        return FUNCTION_NOT_SUPPORTED;
++    if (find_node(args[1]) < 0)
++        return PNP_INVALID_HANDLE;
++    return PNP_SUCCESS;
++}
++
+ static u16
+ handle_pnpXX(u16 *args)
+ {
+@@ -57,6 +150,9 @@
+     dprintf(DEBUG_HDL_pnp, "pnp call arg1=%x\n", arg1);
+ 
+     switch (arg1) {
++    case 0x00: return handle_pnp00(args);
++    case 0x01: return handle_pnp01(args);
++    case 0x02: return handle_pnp02(args);
+     case 0x60: return handle_pnp60(args);
+     default:   return handle_pnpXX(args);
+     }
+@@ -86,3 +182,220 @@
+     PNPHEADER.prot_ip = (u32)entry_pnp_prot - BUILD_BIOS_ADDR;
+     PNPHEADER.checksum -= checksum(&PNPHEADER, sizeof(PNPHEADER));
+ }
++
++
++/****************************************************************
++ * Building the system device nodes (32-bit, at the end of POST)
++ ****************************************************************/
++
++// Node being built: start of the node in PnpNodes, and the write position.
++static u16 NodeStart, NodePos;
++
++static void
++put8(u8 v)
++{
++    if (NodePos < PNP_NODES_SIZE)
++        PnpNodes[NodePos] = v;
++    NodePos++;
++}
++
++static void
++put16(u16 v)
++{
++    put8(v);
++    put8(v >> 8);
++}
++
++// EISA compressed ID: "PNP0A03" -> 41 d0 0a 03.
++static void
++put_eisaid(const char *id)
++{
++    u16 v = ((id[0] - '@') << 10) | ((id[1] - '@') << 5) | (id[2] - '@');
++    put8(v >> 8);
++    put8(v);
++    u8 i, b[4];
++    for (i = 0; i < 4; i++) {
++        char c = id[3 + i];
++        b[i] = c >= 'A' ? c - 'A' + 10 : c - '0';
++    }
++    put8((b[0] << 4) | b[1]);
++    put8((b[2] << 4) | b[3]);
++}
++
++static void
++node_begin(const char *id, u8 base, u8 sub, u8 intf)
++{
++    NodeStart = NodePos;
++    put16(0);                   // size, filled in by node_end
++    put8(PnpNodeCount);         // handle
++    put_eisaid(id);
++    put8(base);
++    put8(sub);
++    put8(intf);
++    put16(0x0003);              // cannot be disabled or configured; static
++}
++
++// Small resource items for the allocated-resource block.
++static void
++res_io(u16 base, u8 len)
++{
++    put8(0x47);                 // I/O port descriptor
++    put8(0x01);                 // 16-bit decode
++    put16(base);
++    put16(base);
++    put8(1);
++    put8(len);
++}
++
++static void
++res_irq(u8 irq)
++{
++    put8(0x22);                 // IRQ descriptor, 2 bytes
++    put16(1 << irq);
++}
++
++static void
++res_dma(u8 chan)
++{
++    put8(0x2a);                 // DMA descriptor
++    put8(1 << chan);
++    put8(0x00);
++}
++
++static void
++res_end(void)
++{
++    put8(0x79);                 // end tag, checksum 0 ("ok")
++    put8(0x00);
++}
++
++static void
++node_end(void)
++{
++    res_end();                  // end of allocated resources
++    res_end();                  // possible resources: none (static)
++    res_end();                  // compatible device IDs: none
++    u16 size = NodePos - NodeStart;
++    if (NodePos > PNP_NODES_SIZE) {
++        NodePos = NodeStart;    // doesn't fit: drop it
++        return;
++    }
++    PnpNodes[NodeStart] = size;
++    PnpNodes[NodeStart + 1] = size >> 8;
++    if (size > PnpNodeMaxSize)
++        PnpNodeMaxSize = size;
++    PnpNodeCount++;
++}
++
++void
++pnp_prepboot(void)
++{
++    if (!CONFIG_PNPBIOS || !runningOnQEMU()
++        || !romfile_loadint("opt/virarth/pnpbios", 0))
++        return;
++
++    NodePos = 0;
++
++    // PCI bus (host bridge), configuration mechanism #1
++    node_begin("PNP0A03", 0x06, 0x00, 0x00);
++    res_io(0xcf8, 8);
++    node_end();
++
++    // Interrupt controllers (8259 pair)
++    node_begin("PNP0000", 0x08, 0x00, 0x01);
++    res_io(0x20, 2);
++    res_io(0xa0, 2);
++    res_irq(2);
++    node_end();
++
++    // DMA controllers and page registers
++    node_begin("PNP0200", 0x08, 0x01, 0x01);
++    res_io(0x00, 16);
++    res_io(0x81, 15);
++    res_io(0xc0, 32);
++    res_dma(4);
++    node_end();
++
++    // System timer (8254)
++    node_begin("PNP0100", 0x08, 0x02, 0x01);
++    res_io(0x40, 4);
++    res_irq(0);
++    node_end();
++
++    // Real-time clock
++    node_begin("PNP0B00", 0x08, 0x03, 0x01);
++    res_io(0x70, 2);
++    res_irq(8);
++    node_end();
++
++    // Keyboard (8042)
++    node_begin("PNP0303", 0x09, 0x00, 0x00);
++    res_io(0x60, 1);
++    res_io(0x64, 1);
++    res_irq(1);
++    node_end();
++
++    // PS/2 mouse (the 8042's aux port, always there on QEMU's pc)
++    node_begin("PNP0F13", 0x09, 0x02, 0x00);
++    res_irq(12);
++    node_end();
++
++    // Speaker
++    node_begin("PNP0800", 0x04, 0x01, 0x00);
++    res_io(0x61, 1);
++    node_end();
++
++    // Numeric coprocessor
++    node_begin("PNP0C04", 0x0b, 0x40, 0x00);
++    res_io(0xf0, 16);
++    res_irq(13);
++    node_end();
++
++    // Floppy controller, when there is a drive
++    if (rtc_read(CMOS_FLOPPY_DRIVE_TYPE)) {
++        node_begin("PNP0700", 0x01, 0x02, 0x00);
++        res_io(0x3f0, 6);
++        res_io(0x3f7, 1);
++        res_irq(6);
++        res_dma(2);
++        node_end();
++    }
++
++    // Serial and parallel ports found by serial_setup / lpt_setup
++    static const u8 com_irq[] = { 4, 3, 4, 3 };
++    int i;
++    for (i = 0; i < 4; i++) {
++        u16 port = GET_BDA(port_com[i]);
++        if (!port)
++            continue;
++        node_begin("PNP0501", 0x07, 0x00, 0x02);
++        res_io(port, 8);
++        res_irq(com_irq[i]);
++        node_end();
++    }
++    for (i = 0; i < 3; i++) {
++        u16 port = GET_BDA(port_lpt[i]);
++        if (!port)
++            continue;
++        node_begin("PNP0400", 0x07, 0x01, 0x00);
++        res_io(port, port == 0x3bc ? 4 : 8);
++        if (i == 0)
++            res_irq(7);
++        node_end();
++    }
++
++    // Other motherboard ports QEMU's pc machine decodes, so that nothing
++    // else is put there: port 92 (A20), ELCR, the QEMU debug port, fw_cfg.
++    // Not the reset register CF9h: it is inside the PCI bus's CF8h-CFFh,
++    // and Windows Me showed the overlap as a conflict on this node.
++    node_begin("PNP0C02", 0x08, 0x80, 0x00);
++    res_io(0x92, 1);
++    res_io(0x4d0, 2);
++    res_io(0x402, 1);
++    res_io(0x510, 12);
++    node_end();
++
++    PnpNodesLen = NodePos;
++    dprintf(1, "PnP BIOS: %d system device nodes (%d bytes)\n"
++            , PnpNodeCount, PnpNodesLen);
++}
+diff -ru '--exclude=out' qemu-11.1.3/roms/seabios/src/post.c seabios-virarth/src/post.c
+--- a/src/post.c	2026-10-29 05:01:52.000000000 +0900
++++ b/src/post.c	2026-12-06 12:12:09.708355900 +0900
+@@ -171,6 +171,7 @@
+     pmm_prepboot();
+     malloc_prepboot();
+     e820_prepboot();
++    pnp_prepboot();
+ 
+     HaveRunPost = 2;
+ 
+diff -ru '--exclude=out' qemu-11.1.3/roms/seabios/src/util.h seabios-virarth/src/util.h
+--- a/src/util.h	2026-10-29 05:01:52.000000000 +0900
++++ b/src/util.h	2026-12-06 12:12:09.659840300 +0900
+@@ -244,6 +244,7 @@
+ // pnpbios.c
+ u16 get_pnp_offset(void);
+ void pnp_init(void);
++void pnp_prepboot(void);
+ 
+ // post.c
+ void interface_init(void);

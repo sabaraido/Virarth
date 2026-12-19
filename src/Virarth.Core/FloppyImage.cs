@@ -2,10 +2,7 @@ using System.Text;
 
 namespace Virarth;
 
-/// <summary>
-/// Writes a 1.44MB FAT12 floppy image with files in its root folder (8.3 names), as DOS FORMAT would lay it out.
-/// The boot sector only says that this isn't a boot disk.
-/// </summary>
+/// <summary>Writes a 1.44MB FAT12 floppy image with files in its root folder; the boot sector only says it isn't bootable.</summary>
 public static class FloppyImage
 {
     const int SectorSize = 512, Sectors = 2880, FatSectors = 9, RootEntries = 224;
@@ -24,7 +21,6 @@ public static class FloppyImage
         0x31, 0xC0, 0xCD, 0x16, 0xCD, 0x19,                                 // done: wait for a key; int 19h
     ];
 
-    /// <param name="label">Volume label, up to 11 characters.</param>
     /// <param name="files">8.3 names (upper case) and their contents.</param>
     public static void Write(string path, string label, IEnumerable<(string Name, byte[] Data)> files)
     {

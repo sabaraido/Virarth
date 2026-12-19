@@ -1,0 +1,68 @@
+; VIRVGA.INF: Virarth's display driver for QEMU's standard VGA (-vga std) on Windows 2000 and XP.
+; VIRVGA.SYS (miniport) + VIRVGAD.DLL (display driver), from agent\virvga in Virarth.
+
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%Virarth%
+DriverVer=12/12/2026,1.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=11
+VirVga.Miniport=12
+VirVga.Display=11
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+VIRVGA.SYS=1
+VIRVGAD.DLL=1
+
+[Manufacturer]
+%Virarth%=Virarth
+
+[Virarth]
+%VirVga.Desc%=VirVga, PCI\VEN_1234&DEV_1111
+
+[VirVga]
+CopyFiles=VirVga.Miniport, VirVga.Display
+
+[VirVga.Miniport]
+VIRVGA.SYS
+
+[VirVga.Display]
+VIRVGAD.DLL
+
+[VirVga.SoftwareSettings]
+AddReg=VirVga.SoftwareDeviceSettings
+
+[VirVga.SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, virvgad
+HKR,, VgaCompatible, %REG_DWORD%, 0
+HKR,, DefaultSettings.BitsPerPel, %REG_DWORD%, 32
+HKR,, DefaultSettings.XResolution, %REG_DWORD%, 1024
+HKR,, DefaultSettings.YResolution, %REG_DWORD%, 768
+
+[VirVga.GeneralConfigData]
+MaximumNumberOfDevices=1
+KeepExistingDriverEnabled=1
+
+[VirVga.Services]
+AddService=virvga, 0x00000002, VirVga_Service
+
+[VirVga_Service]
+ServiceType=1
+StartType=1
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%12%\VIRVGA.SYS
+
+[Strings]
+Virarth="Virarth"
+Disk="Virarth Tools"
+VirVga.Desc="Virarth VGA (QEMU standard VGA)"
+REG_SZ=0x00000000
+REG_MULTI_SZ=0x00010000
+REG_DWORD=0x00010001

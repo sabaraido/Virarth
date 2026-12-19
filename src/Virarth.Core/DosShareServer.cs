@@ -5,22 +5,9 @@ using System.Text;
 
 namespace Virarth;
 
-/// <summary>
-/// Host side of VIRSF.EXE, the shared folder for MS-DOS and Windows 3.1 (agent\virsf): a DOS network redirector
-/// based on EtherDFS that talks to this class through QEMU's virarth-rpc device instead of Ethernet.
-/// Requests and answers are EtherDFS's (EDF5, see agent\virsf\protocol.txt) without the Ethernet header:
-///   request  [version][seq][drive][AL][arguments...]
-///   answer   [version][seq][AX low][AX high][data...]
-/// framed on the chardev as a 32-bit little-endian length and the bytes.
-///
-/// DOS only knows 8.3 names in its code page: host names that are already valid 8.3 names keep them (upper
-/// case); others get a short name "LONGFI~1.TXT", stable while the folder's contents don't change.
-///
-/// It runs for every MS-DOS / Windows 3.1 VM, shared folder or not: VIRSF also sets DOS' clock at load and,
-/// from DOS' idle interrupt (INT 28h, at the prompt), asks once a second whether to shut down (POLL); when told
-/// to, it writes DOS' buffers and SMARTDRV's cache, then says BYE and the VM is powered off (PowerOff).
-/// </summary>
-/// <param name="root">The shared folder, or null for none (VIRSF then maps no drive).</param>
+/// <summary>Host side of VIRSF.EXE (EtherDFS-based DOS shared folder) over QEMU's virarth-rpc device: EDF5 frames
+/// (agent\virsf\protocol.txt) without the Ethernet header, each prefixed with a 32-bit LE length.</summary>
+/// <param name="root">The shared folder, or null for none.</param>
 public sealed class DosShareServer(string? root, int port, Process qemu)
 {
     const byte AlRmdir = 0x01, AlMkdir = 0x03, AlChdir = 0x05, AlClose = 0x06, AlRead = 0x08, AlWrite = 0x09,
@@ -42,8 +29,7 @@ public sealed class DosShareServer(string? root, int port, Process qemu)
     volatile bool _shutdownRequested;
     long _lastPoll = long.MinValue / 2;      // Environment.TickCount64 of VIRSF's last POLL
 
-    /// <summary>VIRSF asked within the last 3 seconds, so it would see a shutdown request: DOS is at its prompt
-    /// (or in a program that reads the keyboard through DOS), and Windows isn't running.</summary>
+    /// <summary>VIRSF polled within 3 s: DOS is at its prompt and Windows isn't running.</summary>
     public bool DosListening => Environment.TickCount64 - Interlocked.Read(ref _lastPoll) < 3000;
 
     /// <summary>Asks VIRSF to shut the VM down at its next POLL (within a second).</summary>
@@ -164,6 +150,7 @@ public sealed class DosShareServer(string? root, int port, Process qemu)
                 f.Position = offset;
                 var n = 0;
                 while (n < len && f.Read(buf, n, len - n) is var r and > 0) n += r;
+                ActivityStats.Add(ActivityStats.ShareRx, n);
                 return Answer(req, 0, buf.AsSpan(0, n));
             }
             case AlWrite when args.Length >= 6:
@@ -177,6 +164,7 @@ public sealed class DosShareServer(string? root, int port, Process qemu)
                 {
                     f.Position = offset;
                     f.Write(data);
+                    ActivityStats.Add(ActivityStats.ShareTx, data.Length);
                 }
                 var b = new byte[2];
                 BinaryPrimitives.WriteUInt16LittleEndian(b, (ushort)data.Length);
@@ -376,10 +364,7 @@ public sealed class DosShareServer(string? root, int port, Process qemu)
         return Answer(req, ErrNoMoreFiles, []);
     }
 
-    // ---- names and paths ----
-
-    /// <summary>A folder's entries with their DOS names: "." and ".." first (except in the root), then the
-    /// folder's contents sorted by name, valid 8.3 names first so they never lose theirs to a short name.</summary>
+    /// <summary>"." and ".." first (not in the root), then valid 8.3 names, so they never lose theirs to a short name.</summary>
     List<Entry> Listing(string dir, bool isRoot)
     {
         var list = new List<Entry>();
@@ -588,8 +573,6 @@ public sealed class DosShareServer(string? root, int port, Process qemu)
         var time = (uint)((t.Hour << 11) | (t.Minute << 5) | (t.Second / 2));
         return (date << 16) | time;
     }
-
-    // ---- identifiers and open files ----
 
     ushort IdOf(string path)
     {

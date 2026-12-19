@@ -4,21 +4,22 @@ using System.Text.Json.Nodes;
 
 namespace Virarth;
 
-/// <summary>
-/// One-off commands on the QMP monitor that 'virarthctl start' keeps for itself (the GUI holds the other
-/// one for input). QMP takes one client per monitor, so each command opens its own short connection.
-/// </summary>
+/// <summary>One-off QMP commands; QMP takes one client per monitor, so each opens its own connection.</summary>
 public static class QmpCommand
 {
     /// <summary>Runs a command; returns null on success, else QMP's error message.</summary>
-    public static string? Execute(int port, string command, JsonObject? arguments = null)
+    public static string? Execute(int port, string command, JsonObject? arguments = null) =>
+        Call(port, command, arguments).Error;
+
+    /// <summary>Runs a command; returns what it returned, or QMP's error message.</summary>
+    public static (JsonNode? Return, string? Error) Call(int port, string command, JsonObject? arguments = null)
     {
         var request = new JsonObject { ["execute"] = command };
         if (arguments is not null) request["arguments"] = arguments;
         try
         {
             using var tcp = new TcpClient();
-            if (!tcp.ConnectAsync("127.0.0.1", port).Wait(2000)) return "QEMU's monitor did not answer";
+            if (!tcp.ConnectAsync("127.0.0.1", port).Wait(2000)) return (null, "QEMU's monitor did not answer");
             var stream = tcp.GetStream();
             stream.ReadTimeout = 10000;
             var reader = new StreamReader(stream, Encoding.UTF8);
@@ -31,32 +32,37 @@ public static class QmpCommand
             {
                 var reply = JsonNode.Parse(line);
                 if (reply?["event"] is not null) continue;
-                return reply?["error"]?["desc"]?.GetValue<string>();
+                return reply?["error"] is { } error
+                    ? (null, error["desc"]?.GetValue<string>() ?? "QEMU refused the command")
+                    : (reply?["return"], null);
             }
-            return "QEMU closed the monitor";
+            return (null, "QEMU closed the monitor");
         }
         catch (Exception e) when (e is IOException or SocketException or AggregateException)
         {
-            return e.Message;
+            return (null, e.Message);
         }
     }
 
-    // The CD drive is the secondary master (index=2), which QEMU names ide1-cd0.
-    const string CdDrive = "ide1-cd0";
+    // The CD drives are the secondary master and slave (index=2, 3), which QEMU names ide1-cd0 and ide1-cd1.
+    public static string CdDrive(int drive) => drive == 1 ? "ide1-cd1" : "ide1-cd0";
 
-    // Drive A: (if=floppy, index=0).
-    const string FloppyDrive = "floppy0";
+    // Drives A: and B: (if=floppy, index=0, 1).
+    public static string FloppyDrive(int drive) => drive == 1 ? "floppy1" : "floppy0";
 
-    /// <summary>Puts an ISO in the running VM's CD drive, or empties it (iso null).</summary>
-    public static string? ChangeCd(int port, string? iso) => Change(port, CdDrive, iso);
+    /// <summary>iso null empties the drive.</summary>
+    public static string? ChangeCd(int port, string? iso, int drive = 0)
+    {
+        var file = iso is null ? null : CdImages.ForQemu(iso);
+        return Change(port, CdDrive(drive), file, file is null ? "raw" : CdImages.Format(file));
+    }
 
-    /// <summary>Puts a floppy image in the running VM's drive A:, or empties it (image null). A 1.23MB image
-    /// goes in as its 1.44MB copy (FloppyImages).</summary>
-    public static string? ChangeFloppy(int port, string? image) =>
-        Change(port, FloppyDrive, image is null ? null : FloppyImages.ForQemu(image));
+    /// <summary>image null empties the drive; a 1.23MB image goes in as its 1.44MB copy (FloppyImages).</summary>
+    public static string? ChangeFloppy(int port, string? image, int drive = 0) =>
+        Change(port, FloppyDrive(drive), image is null ? null : FloppyImages.ForQemu(image), "raw");
 
-    static string? Change(int port, string drive, string? file) => file is null
+    static string? Change(int port, string drive, string? file, string format) => file is null
         ? Execute(port, "eject", new JsonObject { ["device"] = drive, ["force"] = true })
         : Execute(port, "blockdev-change-medium",
-            new JsonObject { ["device"] = drive, ["filename"] = file, ["format"] = "raw" });
+            new JsonObject { ["device"] = drive, ["filename"] = file, ["format"] = format });
 }

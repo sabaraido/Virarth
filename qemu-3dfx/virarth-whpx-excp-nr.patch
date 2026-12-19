@@ -1,0 +1,35 @@
+Virarth: WHPX marks an injected exception as delivered (exception_nr = -1), as KVM does. It left
+exception_nr at the last exception the emulator raised (often a #PF from a VGA burst), and cpu_post_load treats a
+saved exception_nr as an exception being delivered: on resume from a saved state Windows NT 4.0 got a stale #PF
+with CR2 = 0 at its idle loop (STOP 0x0A in hal.dll).
+Apply after virarth-whpx-event-irq.patch.
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2170,6 +2170,7 @@
+         } else if (x86_read_mem(cpu, bytes, lin, first) != MMU_TRANSLATE_SUCCESS ||
+             (first < 15 && x86_read_mem(cpu, bytes + first, lin + first, 15 - first) != MMU_TRANSLATE_SUCCESS)) {
+             env->exception_injected = 0;
++            env->exception_nr = -1;
+             vbs_stop(VBS_FETCH, NULL);
+             break;
+         } else {
+@@ -2260,6 +2261,7 @@
+             env->eip = eip; env->eflags = eflags;
+             env->cc_src = cc_src; env->cc_dst = cc_dst; env->cc_src2 = cc_src2; env->cc_op = cc_op;
+             env->exception_injected = 0;
++            env->exception_nr = -1;
+             vbs_stop(VBS_EXC, NULL);
+             break;
+         }
+@@ -3150,6 +3152,10 @@
+         }
+         whpx_set_reg(cpu, WHvRegisterPendingEvent, reg);
+         cpu->accel->event_pending = true;
++        /* Virarth: delivered, as KVM marks it; a saved exception_nr would be injected again on load */
++        env->exception_nr = -1;
++        env->has_error_code = 0;
++        env->exception_has_payload = 0;
+     }
+ }
+ 

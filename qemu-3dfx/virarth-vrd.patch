@@ -14,12 +14,12 @@ index bc419ae..f9d19aa 100644
  if get_option('vhdx').allowed()
    block_ss.add(files(
      'vhdx-endian.c',
-diff --git a/block/vrd.c b/block/vrd.c
+diff --git a/b/block/vrd.c b/block/vrd.c
 new file mode 100644
-index 0000000..5c78b10
+index 0000000..24eb323
 --- /dev/null
 +++ b/block/vrd.c
-@@ -0,0 +1,1316 @@
+@@ -0,0 +1,1376 @@
 +/*
 + * VRD: Virarth's disk image format.
 + *
@@ -31,6 +31,9 @@ index 0000000..5c78b10
 + *    crash only entries newer than the durable epoch are checked, and those whose data did not reach the disk
 + *    fall back to what they pointed at before. A host crash loses at most the last second, never the image.
 + *  - Offline snapshots: copies of the map; clusters any snapshot points at are copied on write.
++ *  - Migration (Virarth's standby saves the VM's state and a new QEMU resumes it on the same image): the
++ *    image is marked closed when the source lets go of it (inactivate) and read again when the destination
++ *    takes it (invalidate_cache); a destination opens it without writing anything until then.
 + *
 + * Layout (little endian, 64 KiB clusters): cluster 0 holds header slots A (0) and B (4 KiB), written in turn;
 + * the map (32 bytes per guest cluster), the snapshot table and snapshot maps are runs of clusters named by
@@ -54,7 +57,6 @@ index 0000000..5c78b10
 +#include "qemu/coroutine.h"
 +#include "qemu/cutils.h"
 +#include "qemu/timer.h"
-+#include "migration/blocker.h"
 +
 +#define VRD_MAGIC           "VRD\0"
 +#define VRD_SNAP_MAGIC      "VRDS"
@@ -135,7 +137,6 @@ index 0000000..5c78b10
 +    CoMutex alloc_lock;
 +    CoMutex checkpoint_lock;
 +    QEMUTimer *timer;
-+    Error *migration_blocker;
 +} BDRVVrdState;
 +
 +/* ---- encoding ---- */
@@ -524,7 +525,9 @@ index 0000000..5c78b10
 +
 +static void vrd_attach_aio_context(BlockDriverState *bs, AioContext *new_context)
 +{
-+    vrd_start_timer(bs, new_context);
++    if (!(bs->open_flags & BDRV_O_INACTIVE)) {
++        vrd_start_timer(bs, new_context);
++    }
 +}
 +
 +static int coroutine_fn GRAPH_RDLOCK vrd_co_flush_to_os(BlockDriverState *bs)
@@ -670,12 +673,115 @@ index 0000000..5c78b10
 +    s->snap_ref = NULL;
 +}
 +
++/*
++ * Reads the image (header, map, snapshots) and checks it after a crash, in memory only: writes nothing.
++ * *changed and *reverted tell vrd_take which map entries the check put back.
++ */
++static int GRAPH_RDLOCK vrd_load(BlockDriverState *bs, bool **changed, int64_t *reverted, Error **errp)
++{
++    BDRVVrdState *s = bs->opaque;
++    int64_t file_len;
++    uint32_t max_epoch = 0;
++    int ret;
++
++    ret = vrd_load_header(bs, errp);
++    if (ret < 0) {
++        return ret;
++    }
++    file_len = bdrv_getlength(bs->file->bs);
++    if (file_len < 0) {
++        error_setg_errno(errp, -file_len, "Could not get the size of the VRD image");
++        return file_len;
++    }
++    ret = vrd_read_map(bs, s->hdr.map_cluster, &s->map);
++    if (ret < 0) {
++        error_setg_errno(errp, -ret, "Could not read the VRD map");
++        return ret;
++    }
++    ret = vrd_load_snapshots(bs, errp);
++    if (ret < 0) {
++        return ret;
++    }
++
++    *changed = g_new0(bool, s->hdr.map_entries);
++    *reverted = vrd_recover(bs, file_len, *changed);
++    if (*reverted < 0) {
++        error_setg_errno(errp, -*reverted, "Could not check the VRD image after a crash");
++        return *reverted;
++    }
++    ret = vrd_rebuild(bs, file_len, errp);
++    if (ret < 0) {
++        return ret;
++    }
++    for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
++        max_epoch = MAX(max_epoch, s->map[i].epoch);
++    }
++    s->cur_epoch = MAX(max_epoch, s->hdr.durable_epoch) + 1;
++    s->dirty_writes = false;
++    bs->total_sectors = s->hdr.disk_size / BDRV_SECTOR_SIZE;
++    return 0;
++}
++
++/* The image becomes this QEMU's to write: repairs what vrd_load put back, marks it open, starts checkpoints. */
++static int GRAPH_RDLOCK vrd_take(BlockDriverState *bs, const bool *changed, int64_t reverted, Error **errp)
++{
++    BDRVVrdState *s = bs->opaque;
++    int ret;
++
++    if (reverted) {
++        warn_report("VRD image was not closed after the host went down; "
++                    "%" PRId64 " cluster(s) written just before were not on the disk and are back "
++                    "to their earlier contents", reverted);
++        for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
++            if (changed[i] && (ret = vrd_write_entry(bs, i, &s->map[i])) < 0) {
++                error_setg_errno(errp, -ret, "Could not repair the VRD map");
++                return ret;
++            }
++        }
++    }
++    /* Everything written so far becomes durable, then the image is marked open. */
++    ret = bdrv_flush(bs->file->bs);
++    if (ret == 0) {
++        s->hdr.durable_epoch = s->cur_epoch - 1;
++        s->hdr.dirty = 1;
++        s->hdr.host_boot_time = vrd_host_boot_time();
++        ret = vrd_write_header(bs);
++    }
++    if (ret == 0) {
++        ret = bdrv_flush(bs->file->bs);
++    }
++    if (ret < 0) {
++        error_setg_errno(errp, -ret, "Could not write the VRD header");
++        return ret;
++    }
++    vrd_start_timer(bs, bdrv_get_aio_context(bs));
++    return 0;
++}
++
++/* Flushes the image and marks it closed: when QEMU closes it, and when it lets go of it for a migration. */
++static int GRAPH_RDLOCK vrd_mark_closed(BlockDriverState *bs)
++{
++    BDRVVrdState *s = bs->opaque;
++    int ret;
++
++    /* bdrv_close() and bdrv_inactivate_all() flushed the guest's writes already. */
++    ret = bdrv_flush(bs->file->bs);
++    if (ret == 0) {
++        s->hdr.durable_epoch = s->cur_epoch;
++        s->hdr.dirty = 0;
++        ret = vrd_write_header(bs);
++    }
++    if (ret == 0) {
++        ret = bdrv_flush(bs->file->bs);
++    }
++    return ret;
++}
++
 +static int vrd_open(BlockDriverState *bs, QDict *options, int flags, Error **errp)
 +{
 +    BDRVVrdState *s = bs->opaque;
 +    g_autofree bool *changed = NULL;
-+    int64_t file_len, reverted;
-+    uint32_t max_epoch = 0;
++    int64_t reverted = 0;
 +    int ret;
 +
 +    ret = bdrv_open_file_child(NULL, options, "file", bs, errp);
@@ -689,86 +795,45 @@ index 0000000..5c78b10
 +    qemu_co_mutex_init(&s->alloc_lock);
 +    qemu_co_mutex_init(&s->checkpoint_lock);
 +
-+    ret = vrd_load_header(bs, errp);
++    ret = vrd_load(bs, &changed, &reverted, errp);
++    /*
++     * The QEMU of an incoming migration opens the image inactive: until the VM state is loaded, it belongs to the
++     * source. It is taken in vrd_co_invalidate_cache.
++     */
++    if (ret == 0 && s->writable && !(flags & BDRV_O_INACTIVE)) {
++        ret = vrd_take(bs, changed, reverted, errp);
++    }
 +    if (ret < 0) {
-+        goto fail;
++        vrd_stop_timer(bs);
++        vrd_free_state(s);
 +    }
-+    file_len = bdrv_getlength(bs->file->bs);
-+    if (file_len < 0) {
-+        ret = file_len;
-+        error_setg_errno(errp, -ret, "Could not get the size of the VRD image");
-+        goto fail;
-+    }
-+    ret = vrd_read_map(bs, s->hdr.map_cluster, &s->map);
-+    if (ret < 0) {
-+        error_setg_errno(errp, -ret, "Could not read the VRD map");
-+        goto fail;
-+    }
-+    ret = vrd_load_snapshots(bs, errp);
-+    if (ret < 0) {
-+        goto fail;
-+    }
++    return ret;
++}
 +
-+    changed = g_new0(bool, s->hdr.map_entries);
-+    reverted = vrd_recover(bs, file_len, changed);
-+    if (reverted < 0) {
-+        ret = reverted;
-+        error_setg_errno(errp, -ret, "Could not check the VRD image after a crash");
-+        goto fail;
-+    }
-+    ret = vrd_rebuild(bs, file_len, errp);
-+    if (ret < 0) {
-+        goto fail;
-+    }
-+    for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
-+        max_epoch = MAX(max_epoch, s->map[i].epoch);
-+    }
-+    s->cur_epoch = MAX(max_epoch, s->hdr.durable_epoch) + 1;
++/* The source of a migration lets go of the image (the VM's state is saved): it is marked closed. */
++static int GRAPH_RDLOCK vrd_inactivate(BlockDriverState *bs)
++{
++    BDRVVrdState *s = bs->opaque;
 +
-+    if (s->writable) {
-+        if (reverted) {
-+            warn_report("VRD image was not closed after the host went down; "
-+                        "%" PRId64 " cluster(s) written just before were not on the disk and are back "
-+                        "to their earlier contents", reverted);
-+            for (uint64_t i = 0; i < s->hdr.map_entries; i++) {
-+                if (changed[i] && (ret = vrd_write_entry(bs, i, &s->map[i])) < 0) {
-+                    error_setg_errno(errp, -ret, "Could not repair the VRD map");
-+                    goto fail;
-+                }
-+            }
-+        }
-+        /* Everything written so far becomes durable, then the image is marked open. */
-+        ret = bdrv_flush(bs->file->bs);
-+        if (ret == 0) {
-+            s->hdr.durable_epoch = s->cur_epoch - 1;
-+            s->hdr.dirty = 1;
-+            s->hdr.host_boot_time = vrd_host_boot_time();
-+            ret = vrd_write_header(bs);
-+        }
-+        if (ret == 0) {
-+            ret = bdrv_flush(bs->file->bs);
-+        }
-+        if (ret < 0) {
-+            error_setg_errno(errp, -ret, "Could not write the VRD header");
-+            goto fail;
-+        }
-+        vrd_start_timer(bs, bdrv_get_aio_context(bs));
-+    }
++    vrd_stop_timer(bs);
++    return s->writable ? vrd_mark_closed(bs) : 0;
++}
 +
-+    bs->total_sectors = s->hdr.disk_size / BDRV_SECTOR_SIZE;
++/*
++ * The image becomes active: in the destination of a migration once the VM state is loaded, or again in a source
++ * whose migration failed. Another QEMU may have written it since it was read, so all of it is read again.
++ */
++static void coroutine_fn GRAPH_RDLOCK vrd_co_invalidate_cache(BlockDriverState *bs, Error **errp)
++{
++    BDRVVrdState *s = bs->opaque;
++    g_autofree bool *changed = NULL;
++    int64_t reverted = 0;
 +
-+    error_setg(&s->migration_blocker, "The vrd format used by node '%s' does not support live migration",
-+               bdrv_get_device_or_node_name(bs));
-+    ret = migrate_add_blocker_normal(&s->migration_blocker, errp);
-+    if (ret < 0) {
-+        goto fail;
-+    }
-+    return 0;
-+
-+fail:
 +    vrd_stop_timer(bs);
 +    vrd_free_state(s);
-+    return ret;
++    if (vrd_load(bs, &changed, &reverted, errp) == 0 && s->writable) {
++        vrd_take(bs, changed, reverted, errp);
++    }
 +}
 +
 +static void vrd_close(BlockDriverState *bs)
@@ -776,19 +841,12 @@ index 0000000..5c78b10
 +    BDRVVrdState *s = bs->opaque;
 +
 +    vrd_stop_timer(bs);
-+    if (s->writable) {
++    /* An inactive image was marked closed when it was let go of, or was never taken. */
++    if (s->writable && !(bs->open_flags & BDRV_O_INACTIVE)) {
 +        GRAPH_RDLOCK_GUARD_MAINLOOP();
-+        /* bdrv_close() flushed already; this marks the image closed. */
-+        if (bdrv_flush(bs->file->bs) == 0) {
-+            s->hdr.durable_epoch = s->cur_epoch;
-+            s->hdr.dirty = 0;
-+            if (vrd_write_header(bs) == 0) {
-+                bdrv_flush(bs->file->bs);
-+            }
-+        }
++        vrd_mark_closed(bs);
 +    }
 +    vrd_free_state(s);
-+    migrate_del_blocker(&s->migration_blocker);
 +}
 +
 +static int vrd_reopen_prepare(BDRVReopenState *state, BlockReopenQueue *queue, Error **errp)
@@ -1307,6 +1365,8 @@ index 0000000..5c78b10
 +    .bdrv_open                  = vrd_open,
 +    .bdrv_close                 = vrd_close,
 +    .bdrv_reopen_prepare        = vrd_reopen_prepare,
++    .bdrv_inactivate            = vrd_inactivate,
++    .bdrv_co_invalidate_cache   = vrd_co_invalidate_cache,
 +    .bdrv_child_perm            = bdrv_default_perms,
 +    .bdrv_co_create_opts        = vrd_co_create_opts,
 +    .bdrv_has_zero_init         = vrd_has_zero_init,

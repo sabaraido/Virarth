@@ -1,0 +1,21 @@
+Virarth: a VM on WHPX with kernel-irqchip=off can be saved (Virarth's standby for Windows 2000 and XP). It is
+saved stopped, so no dirty tracking is needed, and with the interrupt controllers in QEMU the registers
+whpx_get_registers/whpx_set_registers sync (with the TSC) are all the CPU state. kernel-irqchip=on stays blocked.
+
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -3724,7 +3724,13 @@
+     /* Add migration blockers for all unsupported features of the
+      * Windows Hypervisor Platform
+      */
+-    if (whpx_migration_blocker == NULL) {
++    /*
++     * Virarth: with kernel-irqchip=off, save the VM anyway (Virarth's standby; Windows 2000 and XP run so). It is
++     * saved stopped, so no dirty tracking is needed, and the registers whpx_get_registers/whpx_set_registers sync
++     * (with the TSC) are all the CPU state there is; the PIC, I/O APIC and local APIC are QEMU's own devices then.
++     * With kernel-irqchip=on the local APIC lives in Hyper-V and is not saved: blocked as before.
++     */
++    if (whpx_migration_blocker == NULL && whpx_irqchip_in_kernel()) {
+         error_setg(&whpx_migration_blocker,
+                "State blocked due to missing dirty memory tracking support,"
+                "And some system register/state save-restore ");

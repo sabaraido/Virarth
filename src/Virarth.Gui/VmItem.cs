@@ -1,12 +1,13 @@
 ﻿using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Windows.Media;
+using System.Windows;
 
 namespace Virarth.Gui;
 
-public sealed record Device(string Icon, string Name, string Value);
+/// <summary>Slot: what the device bar can do with it (cd0, fd0, disk, nic0.., null: not on the bar); Block: QEMU drive.</summary>
+public sealed record Device(string Icon, string Name, string Value, string? Slot = null, string? Block = null);
 
-/// <summary>One VM in the list: its saved config plus what it is doing right now.</summary>
 public sealed class VmItem(VmConfig config) : INotifyPropertyChanged
 {
     VmConfig _config = config;
@@ -18,7 +19,7 @@ public sealed class VmItem(VmConfig config) : INotifyPropertyChanged
     public VmConfig Config
     {
         get => _config;
-        set { _config = value; _missing = null; Changed(""); }
+        set { _config = value; _missing = null; _standby = null; Changed(""); }
     }
 
     public VmState State
@@ -33,33 +34,59 @@ public sealed class VmItem(VmConfig config) : INotifyPropertyChanged
         }
     }
 
-    /// <summary>Between clicking Start and the VM answering on its control pipe.</summary>
     public bool Starting
     {
         get => _starting;
         set { _starting = value; Changed(""); }
     }
 
+    bool _suspending;
+
+    /// <summary>Being saved for standby (control pipe busy: polls are skipped).</summary>
+    public bool Suspending
+    {
+        get => _suspending;
+        set { _suspending = value; Changed(""); }
+    }
+
+    bool? _standby;
+
+    public bool InStandby => _standby ??= Virarth.Standby.Exists(Config.Name);
+
+    public void RefreshStandby()
+    {
+        var now = Virarth.Standby.Exists(Config.Name);
+        if (now == _standby) return;
+        _standby = now;
+        Changed("");
+    }
+
+    public string? StandbyBlocker => GuiText.StandbyBlocker(Config);
+
     public string Name => Config.Name;
     public string PresetName => GuiText.OsName(Config.Preset);
-    /// <summary>Virarth Tools' agent has never connected: the VM's page suggests installing them.</summary>
     public bool ToolsMissing => !Config.Installed && State.Agent is null;
     public bool Running => State.Running;
     public bool Stopped => !State.Running && !Starting;
     public bool AgentConnected => State.Agent is not null;
 
     public string StateText =>
-        Starting ? "起動中…" :
-        !State.Running ? "停止" :
-        State.Agent is null ? "実行中（Virarth Tools 未接続）" : "実行中";
+        Suspending ? "スタンバイにしています…" :
+        Starting ? (InStandby ? "再開中…" : "起動中…") :
+        !State.Running ? (InStandby ? "スタンバイ中" : "停止") :
+        State.Agent is null ? "実行中（Virarth Tools 未接続）"
+        : AgentBridge.Outdated(State.Agent) ? "実行中（Virarth Tools が古い：入れ直してください）" : "実行中";
 
     public Brush StateBrush =>
-        Starting ? Brushes.Orange : !State.Running ? Brushes.Gray : State.Agent is null ? Brushes.Orange : Brushes.LimeGreen;
+        Suspending || Starting ? Brushes.Orange : !State.Running ? (InStandby ? Brushes.SteelBlue : Brushes.Gray)
+        : State.Agent is null ? Brushes.Orange : Brushes.LimeGreen;
+
+    public string PowerOnText => InStandby ? "この仮想マシンを再開（スタンバイの続きから）" : "この仮想マシンをパワーオン";
 
     public string AgentText => State.Agent is { } a ? $"接続中 — {AgentBridge.DescribeAgent(a)}" : State.Running ? "未接続" : "—";
 
     public string Hardware =>
-        $"{Config.Cpu} / {Config.RamMb}MB / VGA {Config.Vga} / {(Config.Sound ? "SB16" : "音なし")} / NIC {Config.Nic}";
+        $"{Config.Cpu} / {Config.RamMb}MB / VGA {Config.Vga} / {(!Config.Sound ? "音なし" : Config.UsesAc97 ? "AC97" : "SB16")} / NIC {Config.Nic}";
 
     public string AccelText => Config.PeriodSpeed
         ? $"当時並の速さ（{Presets.PeriodText(Config.Preset)}、TCG）"
@@ -81,8 +108,7 @@ public sealed class VmItem(VmConfig config) : INotifyPropertyChanged
 
     string? _missing;
 
-    /// <summary>The files the settings name that aren't there, for the warning on the VM's page (null: none).
-    /// Checked again at every poll (RefreshMissing), since files go away without vm.json changing.</summary>
+    /// <summary>Missing files the settings name (null: none); rechecked every poll.</summary>
     public string? MissingText => _missing ??= DescribeMissing() ?? "";
     public bool HasMissing => MissingText is { Length: > 0 };
 
@@ -113,34 +139,74 @@ public sealed class VmItem(VmConfig config) : INotifyPropertyChanged
     public string ShareText => Config.Share ?? "（なし）";
     public string Folder => VmStore.VmDir(Config.Name);
 
-    public string ScreenText =>
-        Starting ? "起動中…" :
-        Running ? "実行中\n（画面を表示できるようになるまでお待ちください）" : "電源オフ";
+    (DateTime When, ImageSource? Image) _screen;
 
-    /// <summary>The hardware list on the VM's summary page, as VMware shows it.</summary>
-    public IReadOnlyList<Device> Devices =>
-    [
-        new("🧠", "メモリ", $"{Config.RamMb} MB"),
-        new("🔲", "CPU", $"{CpuModels.Describe(Config.Cpu)}（{(Config.RunsOnWhpx ? "仮想化" : "エミュレーション")}）"
-                              + (Config.PeriodSpeed ? $"、当時並の速さ {Presets.PeriodText(Config.Preset)}" : "")),
-        new("💽", "ハードディスク (IDE)", DiskSize()),
-        new("💿", "CD/DVD (IDE)", CdText),
-        new("💾", "フロッピー (A:)", FloppyText),
-        new("🌐", "ネットワーク", $"{GuiText.NicName(Config.Nic)}（NAT）"),
-        new("🔊", "サウンド", !Config.Sound ? "なし" : Config.Preset == "win31" ? "Sound Blaster 16 + AdLib" : "Sound Blaster 16"),
-        new("🖥", "ディスプレイ", Config.Vga == "cirrus" ? "Cirrus Logic GD5446" : "標準 VGA"),
-        new("🖱", "マウス", Config.UsbTablet ? "USB タブレット（絶対座標）" : "PS/2"),
-        new("📁", "共有フォルダ", Config.Share is null ? "なし" : $"{Config.Share}（ネットワークドライブ）"),
-        new("✨", "3D パススルー", Config.Passthrough3d ? "qemu-3dfx（Glide / OpenGL / Direct3D、試験的）" : "なし"),
-    ];
-
-    string DiskSize()
+    /// <summary>The screen saved with the standby state, while the VM is in standby or resuming.</summary>
+    public ImageSource? StandbyScreen
     {
-        try { return $"{new FileInfo(VmStore.DiskPath(Config.Name)).Length / (1024.0 * 1024 * 1024):0.0} GB 使用"; }
+        get
+        {
+            if (!InStandby || Running || Suspending) return null;
+            var path = Virarth.Standby.ScreenPath(Config.Name);
+            var when = File.Exists(path) ? File.GetLastWriteTimeUtc(path) : default;
+            if (when != _screen.When) _screen = (when, when == default ? null : Ppm.Load(path));
+            return _screen.Image;
+        }
+    }
+
+    public VerticalAlignment ScreenTextPlace => StandbyScreen is null ? VerticalAlignment.Center : VerticalAlignment.Bottom;
+
+    public string ScreenText =>
+        Suspending ? "スタンバイにしています…" :
+        Starting ? (InStandby ? "再開中…" : "起動中…") :
+        Running ? "実行中\n（画面を表示できるようになるまでお待ちください）" :
+        InStandby ? $"スタンバイ中（{Virarth.Standby.Load(Config.Name)?.SavedAt:M/d HH:mm} に保存）\nパワーオンすると、続きから再開します" : "電源オフ";
+
+    public IReadOnlyList<Device> Devices
+    {
+        get
+        {
+            var list = new List<Device>
+            {
+                new("Memory", "メモリ", $"{Config.RamMb} MB"),
+                new("Cpu", "CPU", $"{CpuModels.Describe(Config.Cpu)}{(Config.Cores > 1 ? $" ×{Config.Cores} コア" : "")}（{(Config.RunsOnWhpx ? "仮想化" : "エミュレーション")}）"
+                                      + (Config.PeriodSpeed ? $"、当時並の速さ {Presets.PeriodText(Config.Preset)}" : "")),
+            };
+            var disks = VmStore.Disks(Config);
+            for (var i = 0; i < disks.Count; i++)
+                list.Add(new("Disk", disks.Count > 1 ? $"ハードディスク {i + 1} ({GuiText.DiskBus(i, Config.IdeDiskSlots)})"
+                    : $"ハードディスク ({GuiText.DiskBus(i, Config.IdeDiskSlots)})", DiskSize(disks[i]), "disk", DiskBlock(i)));
+            if (Config.CdDrive) list.Add(new("Cd", Config.CdDrive2 ? "CD/DVD 1 (IDE)" : "CD/DVD (IDE)", CdText, "cd0", "ide1-cd0"));
+            if (Config.CdDrive && Config.CdDrive2) list.Add(new("Cd", "CD/DVD 2 (IDE)", Config.Cd2 is null ? "（空）" : Path.GetFileName(Config.Cd2), "cd1", "ide1-cd1"));
+            if (Config.FloppyDrives > 0) list.Add(new("Floppy", "フロッピー (A:)", FloppyText, "fd0", "floppy0"));
+            if (Config.FloppyDrives > 1) list.Add(new("Floppy", "フロッピー (B:)", Config.FloppyB is null ? "（空）" : Path.GetFileName(Config.FloppyB), "fd1", "floppy1"));
+            for (var i = 0; i < Config.NicCount; i++)
+                list.Add(new("Network", Config.NicCount > 1 ? $"ネットワーク {i + 1}" : "ネットワーク", $"{GuiText.NicName(Config.Nic)}（NAT）", $"nic{i}"));
+            if (Config.SoundName is { } snd) list.Add(new("Sound", "サウンド", Config.Preset == "win31" ? "Sound Blaster 16 + AdLib" : snd, "sound"));
+            list.Add(new("Monitor", "モニタ", (Config.Vga == "cirrus" ? "Cirrus Logic GD5446" : "標準 VGA")
+                                        + (Config.Passthrough3d ? "、3D パススルー（試験的）" : "")));
+            list.Add(new("Mouse", "マウス", (Config.UsbTablet && Presets.AllowsUsbTablet(Config.Preset) ? "USB タブレット" : "PS/2")
+                                         + (Config.MouseIntegration ? "（マウス統合あり）" : "（マウス統合なし）")));
+            if (Config.GameController != "off") list.Add(new("Game", "ゲームコントローラー", GuiText.GameControllerName(Config.GameController)));
+            if (Config.Share is not null) list.Add(new("Share", "共有フォルダ", $"{Config.Share}（ネットワークドライブ）", "share"));
+            if (Config.Printer) list.Add(new("Printer", "プリンタ", $"{PrinterModels.Name(Config.PrinterModel)}（LPT1、印刷したものはファイルになる）", "printer"));
+            return list;
+        }
+    }
+
+    /// <summary>QEMU drive id of the i-th disk (Qemu.AddDisks: IDE first, then SCSI).</summary>
+    string DiskBlock(int i)
+    {
+        (int Bus, int Unit)[] ide = [(0, 0), (0, 1), (1, 1)];
+        return i < Config.IdeDiskSlots ? $"ide{ide[i].Bus}-hd{ide[i].Unit}" : $"scsi0-hd{i - Config.IdeDiskSlots}";
+    }
+
+    static string DiskSize(string path)
+    {
+        try { return $"{new FileInfo(path).Length / (1024.0 * 1024 * 1024):0.0} GB 使用"; }
         catch (IOException) { return "—"; }
     }
 
-    // What UI Automation (screen readers) reports for the item in the library tree.
     public override string ToString() => Name;
 
     void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));

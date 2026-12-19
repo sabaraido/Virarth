@@ -3,20 +3,17 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:Virarth.Gui">
     <Grid>
-        <!-- Running: the VM's screen (QEMU's window, adopted) -->
         <!-- Hidden, not Collapsed: the host window must exist for QEMU's window to be moved into it. -->
         <Grid x:Name="ScreenArea">
             <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
             <Grid.RowDefinitions><RowDefinition /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
             <local:ConsoleHost x:Name="ConsoleView" Visibility="Hidden" />
-            <!-- Only when the guest screen is bigger than the tab (the window is maximized, say) -->
             <ScrollBar x:Name="VScroll" Grid.Column="1" Orientation="Vertical" Visibility="Collapsed"
                        ValueChanged="Scroll_ValueChanged" />
             <ScrollBar x:Name="HScroll" Grid.Row="1" Orientation="Horizontal" Visibility="Collapsed"
                        ValueChanged="Scroll_ValueChanged" />
         </Grid>
 
-        <!-- Stopped (or the window isn't there yet): summary, like VMware's VM tab -->
         <ScrollViewer x:Name="Summary" VerticalScrollBarVisibility="Auto">
             <Grid Margin="24,16">
                 <Grid.ColumnDefinitions>
@@ -32,37 +29,35 @@
                 <TextBlock Grid.ColumnSpan="3" Text="{Binding Name}" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,12" />
 
                 <StackPanel Grid.Row="1">
-                    <!-- Files the settings name that aren't there (moved, deleted, a drive not plugged in) -->
                     <Border Visibility="{Binding HasMissing, Converter={StaticResource BoolToVisibility}}"
                             Background="#FFF4E5" BorderBrush="#E8A33D" BorderThickness="1" CornerRadius="4"
                             Padding="10,8" Margin="0,0,0,14">
                         <DockPanel>
-                            <TextBlock DockPanel.Dock="Left" Text="⚠" FontSize="16" Foreground="#B26A00" Margin="0,0,8,0" />
+                            <local:Icon DockPanel.Dock="Left" Kind="Warning" Brush="#B26A00" VerticalAlignment="Top" Margin="0,1,8,0" />
                             <TextBlock Text="{Binding MissingText}" TextWrapping="Wrap" Foreground="#5C3A00" />
                         </DockPanel>
                     </Border>
                     <TextBlock>
                         <Hyperlink Click="PowerOn_Click" IsEnabled="{Binding Stopped}">
-                            <Run Text="▶" Foreground="ForestGreen" /> <Run Text="この仮想マシンをパワーオン" />
+                            <InlineUIContainer BaselineAlignment="Center"><local:Icon Kind="Play" Width="14" Height="14" Brush="ForestGreen" /></InlineUIContainer> <Run Text="{Binding PowerOnText, Mode=OneWay}" />
                         </Hyperlink>
                     </TextBlock>
                     <TextBlock Margin="0,6,0,0">
                         <Hyperlink Click="PowerOnCd_Click" IsEnabled="{Binding Stopped}">
-                            <Run Text="💿" /> <Run Text="CD から起動（OS のインストール）" />
+                            <InlineUIContainer BaselineAlignment="Center"><local:Icon Kind="Cd" Width="14" Height="14" /></InlineUIContainer> <Run Text="CD から起動（OS のインストール）" />
                         </Hyperlink>
                     </TextBlock>
                     <TextBlock Margin="0,6,0,0">
                         <Hyperlink Click="PowerOnFloppy_Click" IsEnabled="{Binding Stopped}">
-                            <Run Text="💾" /> <Run Text="フロッピーから起動" />
+                            <InlineUIContainer BaselineAlignment="Center"><local:Icon Kind="Floppy" Width="14" Height="14" /></InlineUIContainer> <Run Text="フロッピーから起動" />
                         </Hyperlink>
                     </TextBlock>
                     <TextBlock Margin="0,6,0,0">
                         <Hyperlink Click="Settings_Click" IsEnabled="{Binding Stopped}">
-                            <Run Text="⚙" /> <Run Text="仮想マシン設定を編集" />
+                            <InlineUIContainer BaselineAlignment="Center"><local:Icon Kind="Settings" Width="14" Height="14" /></InlineUIContainer> <Run Text="仮想マシン設定を編集" />
                         </Hyperlink>
                     </TextBlock>
 
-                    <!-- Virarth Tools' agent has never connected: suggest installing them -->
                     <Border Visibility="{Binding ToolsMissing, Converter={StaticResource BoolToVisibility}}"
                             Background="{StaticResource AccentSoft}" CornerRadius="8" Padding="14,10" Margin="0,16,0,0">
                         <StackPanel>
@@ -82,10 +77,10 @@
                                 <Grid Margin="0,3">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="28" />
-                                        <ColumnDefinition Width="150" />
+                                        <ColumnDefinition Width="210" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="{Binding Icon}" />
+                                    <local:Icon Kind="{Binding Icon}" Width="16" Height="16" HorizontalAlignment="Left" Foreground="#3A4654" />
                                     <TextBlock Grid.Column="1" Text="{Binding Name}" />
                                     <TextBlock Grid.Column="2" Text="{Binding Value}" Opacity="0.75" TextTrimming="CharacterEllipsis" />
                                 </Grid>
@@ -96,8 +91,13 @@
 
                 <StackPanel Grid.Row="1" Grid.Column="2" Width="340">
                     <Border Background="Black" Height="255" CornerRadius="4">
-                        <TextBlock Text="{Binding ScreenText}" Foreground="#99FFFFFF" HorizontalAlignment="Center"
-                                   VerticalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="16" />
+                        <Grid>
+                            <Image Source="{Binding StandbyScreen}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" />
+                            <Border VerticalAlignment="{Binding ScreenTextPlace}" Background="#B0000000" CornerRadius="4" Margin="6">
+                                <TextBlock Text="{Binding ScreenText}" Foreground="#CCFFFFFF" HorizontalAlignment="Center"
+                                           TextAlignment="Center" TextWrapping="Wrap" Margin="10,6" />
+                            </Border>
+                        </Grid>
                     </Border>
                     <TextBlock Style="{StaticResource SectionHeader}" Text="仮想マシンの詳細" />
                     <Grid>

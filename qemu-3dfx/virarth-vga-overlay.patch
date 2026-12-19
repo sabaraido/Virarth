@@ -1,0 +1,347 @@
+Virarth: a YUV video overlay on the std VGA, for DirectDraw on Windows 9x (vmhal9x). Ports 0x5F8 (index)
+and 0x5FC (data, 32-bit): ID "VOV1", CTRL (show, destination color key), FOURCC (YUY2, UYVY, planar YV12),
+source offset / pitch / size in VRAM, destination rectangle, color key, chroma plane offsets. Writing CTRL
+latches the registers. The overlay is scaled and converted to RGB (BT.601) while the screen is drawn, so a
+video player in the guest no longer converts YUV to RGB itself. Apply after virarth-vga-dac8-migration.patch.
+
+diff -ruN a/hw/display/vga.c b/hw/display/vga.c
+--- a/hw/display/vga.c	2026-12-09 07:31:44.182835200 +0900
++++ b/hw/display/vga.c	2026-12-09 07:31:44.262757500 +0900
+@@ -725,6 +725,204 @@
+     s->vbe_index = val;
+ }
+ 
++/*
++ * Virarth YUV overlay (virarth-vga-overlay.patch).
++ *
++ * Virarth's vmhal9x (the Windows 9x DirectDraw HAL of vmdisp9x) puts YUY2 / UYVY overlay surfaces in VRAM and
++ * points these registers at them; the overlay is scaled, converted to RGB and composited into the picture
++ * here, where the primary surface has the destination color key. Video players that use an overlay (Windows
++ * Media Player 6.4 / 7) then skip their own YUV->RGB conversion, which on TCG is a good part of the guest's
++ * CPU time while playing a video.
++ *
++ * Index port 0x5f8, data port 0x5fc (32-bit). Writing CTRL makes all registers take effect at once.
++ */
++#define VOVL_ID 0x31564f56 /* "VOV1" */
++enum {
++    VOVL_REG_ID, VOVL_REG_CTRL, VOVL_REG_FOURCC, VOVL_REG_SRC_OFFSET, VOVL_REG_SRC_PITCH,
++    VOVL_REG_SRC_W, VOVL_REG_SRC_H, VOVL_REG_DST_X, VOVL_REG_DST_Y, VOVL_REG_DST_W, VOVL_REG_DST_H,
++    VOVL_REG_COLORKEY, VOVL_REG_SRC_OFFSET_U, VOVL_REG_SRC_OFFSET_V, VOVL_REG_NB
++};
++#define VOVL_CTRL_SHOW 1
++#define VOVL_CTRL_KEY  2
++#define VOVL_FOURCC_YUY2 0x32595559
++#define VOVL_FOURCC_UYVY 0x59565955
++#define VOVL_FOURCC_YV12 0x32315659 /* planar 4:2:0, chroma planes at SRC_OFFSET_U / _V, pitch / 2 */
++
++static uint64_t vovl_read(void *opaque, hwaddr addr, unsigned size)
++{
++    VGACommonState *s = opaque;
++
++    if (addr < 4) {
++        return s->ovl_index;
++    }
++    if (s->ovl_index == VOVL_REG_ID) {
++        return VOVL_ID;
++    }
++    return s->ovl_index < VOVL_REG_NB ? s->ovl_regs[s->ovl_index] : 0;
++}
++
++static void vovl_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    VGACommonState *s = opaque;
++    int i;
++
++    if (addr < 4) {
++        s->ovl_index = val;
++        return;
++    }
++    if (s->ovl_index == VOVL_REG_ID || s->ovl_index >= VOVL_REG_NB) {
++        return;
++    }
++    s->ovl_regs[s->ovl_index] = val;
++    if (s->ovl_index == VOVL_REG_CTRL) {
++        /* a flip only moves SRC_OFFSET: the overlay's lines are redrawn every frame anyway */
++        for (i = 0; i < VOVL_REG_NB; i++) {
++            if (i != VOVL_REG_SRC_OFFSET && i != VOVL_REG_SRC_OFFSET_U && i != VOVL_REG_SRC_OFFSET_V &&
++                s->ovl_live[i] != s->ovl_regs[i]) {
++                s->ovl_geom_dirty = true;
++            }
++        }
++        memcpy(s->ovl_live, s->ovl_regs, sizeof(s->ovl_live));
++    }
++}
++
++static const MemoryRegionOps vovl_ops = {
++    .read = vovl_read,
++    .write = vovl_write,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 4,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void vovl_off(VGACommonState *s)
++{
++    if (s->ovl_live[VOVL_REG_CTRL] & VOVL_CTRL_SHOW) {
++        s->ovl_geom_dirty = true;
++    }
++    s->ovl_regs[VOVL_REG_CTRL] = 0;
++    s->ovl_live[VOVL_REG_CTRL] = 0;
++}
++
++/* what one frame composites: the destination clipped to the screen and the source mapping */
++typedef struct VovlFrame {
++    int x0, x1, y0, y1;         /* clipped destination */
++    int dx, dy, dh;             /* unclipped destination origin and height */
++    uint32_t src, pitch, sh;
++    uint32_t src_u, src_v;      /* planar: chroma planes, pitch / 2, half height */
++    uint64_t xstep;             /* source pixels per destination pixel, 16.16 */
++    bool uyvy, planar, keyed;
++    uint32_t key, key_mask;
++    int bytespp;
++} VovlFrame;
++
++static bool vovl_prepare(VGACommonState *s, VovlFrame *f, int width, int height, int depth)
++{
++    const uint32_t *r = s->ovl_live;
++    uint32_t sw = r[VOVL_REG_SRC_W], sh = r[VOVL_REG_SRC_H];
++    int32_t dx = r[VOVL_REG_DST_X], dy = r[VOVL_REG_DST_Y];
++    int32_t dw = r[VOVL_REG_DST_W], dh = r[VOVL_REG_DST_H];
++
++    if (!(r[VOVL_REG_CTRL] & VOVL_CTRL_SHOW) || depth < 15 || (s->gr[VGA_GFX_MODE] & 0x60) != 0x40) {
++        return false;
++    }
++    if (r[VOVL_REG_FOURCC] != VOVL_FOURCC_YUY2 && r[VOVL_REG_FOURCC] != VOVL_FOURCC_UYVY &&
++        r[VOVL_REG_FOURCC] != VOVL_FOURCC_YV12) {
++        return false;
++    }
++    f->planar = r[VOVL_REG_FOURCC] == VOVL_FOURCC_YV12;
++    if (sw == 0 || sh == 0 || sw > 4096 || sh > 4096 || dw <= 0 || dh <= 0 || dw > 16384 || dh > 16384 ||
++        r[VOVL_REG_SRC_PITCH] > 65536) {
++        return false;
++    }
++    if (f->planar) {
++        uint64_t cend = (uint64_t)(r[VOVL_REG_SRC_PITCH] / 2) * ((sh - 1) / 2) + (sw + 1) / 2;
++        if ((uint64_t)r[VOVL_REG_SRC_OFFSET] + (uint64_t)r[VOVL_REG_SRC_PITCH] * (sh - 1) + sw > s->vram_size ||
++            r[VOVL_REG_SRC_OFFSET_U] + cend > s->vram_size || r[VOVL_REG_SRC_OFFSET_V] + cend > s->vram_size) {
++            return false;
++        }
++    } else if ((uint64_t)r[VOVL_REG_SRC_OFFSET] + (uint64_t)r[VOVL_REG_SRC_PITCH] * (sh - 1) +
++               ((sw + 1) & ~1) * 2 > s->vram_size) {
++        return false;
++    }
++    f->x0 = MAX(dx, 0);
++    f->x1 = MIN((int64_t)dx + dw, width);
++    f->y0 = MAX(dy, 0);
++    f->y1 = MIN((int64_t)dy + dh, height);
++    if (f->x0 >= f->x1 || f->y0 >= f->y1) {
++        return false;
++    }
++    f->dx = dx;
++    f->dy = dy;
++    f->dh = dh;
++    f->src = r[VOVL_REG_SRC_OFFSET];
++    f->src_u = r[VOVL_REG_SRC_OFFSET_U];
++    f->src_v = r[VOVL_REG_SRC_OFFSET_V];
++    f->pitch = r[VOVL_REG_SRC_PITCH];
++    f->sh = sh;
++    f->xstep = ((uint64_t)sw << 16) / dw;
++    f->uyvy = r[VOVL_REG_FOURCC] == VOVL_FOURCC_UYVY;
++    f->keyed = r[VOVL_REG_CTRL] & VOVL_CTRL_KEY;
++    f->key_mask = depth >= 24 ? 0xffffff : (1u << depth) - 1;
++    f->key = r[VOVL_REG_COLORKEY] & f->key_mask;
++    f->bytespp = (depth + 7) / 8;
++    return true;
++}
++
++static inline uint32_t vovl_rgb(int y, int u, int v)
++{
++    int c = 298 * (y - 16), d = u - 128, e = v - 128;
++    int r = (c + 409 * e + 128) >> 8;
++    int g = (c - 100 * d - 208 * e + 128) >> 8;
++    int b = (c + 516 * d + 128) >> 8;
++
++    r = r < 0 ? 0 : (r > 255 ? 255 : r);
++    g = g < 0 ? 0 : (g > 255 ? 255 : g);
++    b = b < 0 ? 0 : (b > 255 ? 255 : b);
++    return (r << 16) | (g << 8) | b;
++}
++
++/* composites the overlay into line y of the shadow surface (x8r8g8b8); addr = the guest's line in VRAM */
++static void vovl_draw_line(VGACommonState *s, const VovlFrame *f, uint8_t *d, uint32_t addr, int y)
++{
++    uint32_t *dst = (uint32_t *)d;
++    uint32_t sy = (uint64_t)(y - f->dy) * f->sh / f->dh;
++    const uint8_t *src = s->vram_ptr + f->src + sy * f->pitch;
++    const uint8_t *prim = s->vram_ptr + addr;
++    const uint8_t *srcu = s->vram_ptr + f->src_u + (sy >> 1) * (f->pitch >> 1);
++    const uint8_t *srcv = s->vram_ptr + f->src_v + (sy >> 1) * (f->pitch >> 1);
++    int x;
++
++    if (f->keyed && (uint64_t)addr + (uint64_t)f->x1 * f->bytespp > s->vram_size) {
++        return;
++    }
++    for (x = f->x0; x < f->x1; x++) {
++        uint32_t sx;
++        const uint8_t *p;
++
++        if (f->keyed) {
++            const uint8_t *q = prim + x * f->bytespp;
++            uint32_t raw = f->bytespp == 2 ? lduw_le_p(q) :
++                           f->bytespp == 3 ? (q[0] | (q[1] << 8) | (q[2] << 16)) : ldl_le_p(q);
++            if ((raw & f->key_mask) != f->key) {
++                continue;
++            }
++        }
++        sx = ((uint64_t)(x - f->dx) * f->xstep) >> 16;
++        if (f->planar) {
++            dst[x] = vovl_rgb(src[sx], srcu[sx >> 1], srcv[sx >> 1]);
++            continue;
++        }
++        p = src + (sx & ~1u) * 2;
++        if (f->uyvy) {
++            dst[x] = vovl_rgb(p[1 + (sx & 1) * 2], p[0], p[2]);
++        } else {
++            dst[x] = vovl_rgb(p[(sx & 1) * 2], p[1], p[3]);
++        }
++    }
++}
++
+ void vbe_ioport_write_data(void *opaque, uint32_t addr, uint32_t val)
+ {
+     VGACommonState *s = opaque;
+@@ -759,6 +957,7 @@
+             vga_update_memory_access(s);
+             break;
+         case VBE_DISPI_INDEX_ENABLE:
++            vovl_off(s); /* Virarth overlay: a mode switch hides it */
+             if ((val & VBE_DISPI_ENABLED) &&
+                 !(s->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED)) {
+ 
+@@ -1510,6 +1709,8 @@
+     vga_draw_line_func *vga_draw_line = NULL;
+     bool allocate_surface, force_shadow = false;
+     pixman_format_code_t format;
++    VovlFrame ovl_frame;
++    bool ovl;
+ #if HOST_BIG_ENDIAN
+     bool byteswap = !s->big_endian_fb;
+ #else
+@@ -1636,6 +1837,15 @@
+         allocate_surface = true;
+     }
+ 
++    /* Virarth overlay: composited into a shadow surface; switching it on/off or moving it redraws all */
++    ovl = vovl_prepare(s, &ovl_frame, disp_width, height, depth);
++    allocate_surface |= ovl;
++    if (ovl != s->ovl_was_on || s->ovl_geom_dirty) {
++        full_update = 1;
++        s->ovl_was_on = ovl;
++        s->ovl_geom_dirty = false;
++    }
++
+     if (s->params.line_offset != s->last_line_offset ||
+         disp_width != s->last_width ||
+         height != s->last_height ||
+@@ -1728,6 +1938,8 @@
+         }
+         /* explicit invalidation for the hardware cursor (cirrus only) */
+         update |= vga_scanline_invalidated(s, y);
++        /* the overlay's source is offscreen VRAM: its lines are redrawn every frame */
++        update |= ovl && y >= ovl_frame.y0 && y < ovl_frame.y1;
+         if (update) {
+             if (y_start < 0)
+                 y_start = y;
+@@ -1737,6 +1949,9 @@
+                 if (p) {
+                     memcpy(d, p, disp_width * sizeof(uint32_t));
+                 }
++                if (ovl && y >= ovl_frame.y0 && y < ovl_frame.y1) {
++                    vovl_draw_line(s, &ovl_frame, d, addr, y);
++                }
+                 if (s->cursor_draw_line)
+                     s->cursor_draw_line(s, d, y);
+             }
+@@ -1856,6 +2071,10 @@
+ 
+ void vga_common_reset(VGACommonState *s)
+ {
++    s->ovl_index = 0;
++    memset(s->ovl_regs, 0, sizeof(s->ovl_regs));
++    memset(s->ovl_live, 0, sizeof(s->ovl_live));
++    s->ovl_geom_dirty = true;
+     s->sr_index = 0;
+     memset(s->sr, '\0', sizeof(s->sr));
+     memset(s->sr_vbe, '\0', sizeof(s->sr_vbe));
+@@ -2152,6 +2371,35 @@
+     return s->default_endian_fb != s->big_endian_fb;
+ }
+ 
++static bool vga_overlay_state_needed(void *opaque)
++{
++    VGACommonState *s = opaque;
++
++    return s->ovl_live[VOVL_REG_CTRL] & VOVL_CTRL_SHOW;
++}
++
++static int vga_overlay_post_load(void *opaque, int version_id)
++{
++    VGACommonState *s = opaque;
++
++    s->ovl_geom_dirty = true;
++    return 0;
++}
++
++static const VMStateDescription vmstate_vga_overlay = {
++    .name = "vga.virarth-overlay",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = vga_overlay_state_needed,
++    .post_load = vga_overlay_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(ovl_index, VGACommonState),
++        VMSTATE_UINT32_ARRAY(ovl_regs, VGACommonState, 16),
++        VMSTATE_UINT32_ARRAY(ovl_live, VGACommonState, 16),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_vga_endian = {
+     .name = "vga.endian",
+     .version_id = 1,
+@@ -2202,6 +2450,7 @@
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_vga_endian,
++        &vmstate_vga_overlay,
+         NULL
+     }
+ };
+@@ -2381,5 +2630,8 @@
+     if (vbe_ports) {
+         portio_list_init(&s->vbe_port_list, obj, vbe_ports, s, "vbe");
+         portio_list_add(&s->vbe_port_list, address_space_io, 0x1ce);
++        /* Virarth overlay registers (0x5f0-0x5f4 are virarth-rpc and isa-debug-exit) */
++        memory_region_init_io(&s->ovl_io, obj, &vovl_ops, s, "virarth-vga-overlay", 8);
++        memory_region_add_subregion(address_space_io, 0x5f8, &s->ovl_io);
+     }
+ }
+diff -ruN a/hw/display/vga_int.h b/hw/display/vga_int.h
+--- a/hw/display/vga_int.h	2026-12-09 07:31:44.222841000 +0900
++++ b/hw/display/vga_int.h	2026-12-09 07:31:44.279758100 +0900
+@@ -154,6 +154,13 @@
+     vga_update_retrace_info_fn update_retrace_info;
+     union vga_retrace retrace_info;
+     uint8_t is_vbe_vmstate;
++    /* Virarth YUV overlay (virarth-vga-overlay.patch): index port 0x5f8, data port 0x5fc */
++    MemoryRegion ovl_io;
++    uint32_t ovl_index;
++    uint32_t ovl_regs[16];  /* as written by the guest */
++    uint32_t ovl_live[16];  /* in effect: copied from ovl_regs when the guest writes CTRL */
++    bool ovl_was_on;        /* the overlay was composited in the last frame */
++    bool ovl_geom_dirty;    /* the overlay moved or was switched: redraw the whole screen */
+ } VGACommonState;
+ 
+ static inline int c6_to_8(int v)

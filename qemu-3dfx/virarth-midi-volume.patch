@@ -1,0 +1,61 @@
+Virarth: FM music (the AdLib, OPL2 at 388h, which Virarth adds for MS-DOS and Windows 3.1) follows the SB16
+mixer's MIDI volume (34h/35h, SB Pro 26h) and master, as the FM chip on a real Sound Blaster did. Before, the
+MIDI slider did nothing. Apply after virarth-cd-volume.patch.
+
+--- a/include/qemu/audio.h
++++ b/include/qemu/audio.h
+@@ -137,6 +137,8 @@
+  * AC97 set it; the CD drive reads it as it plays.
+  */
+ extern uint8_t virarth_cd_mixer_l, virarth_cd_mixer_r;
++/* Virarth: the same for FM music (hw/audio/adlib.c) from the SB16's MIDI and master volumes. */
++extern uint8_t virarth_fm_mixer_l, virarth_fm_mixer_r;
+ 
+ static inline void
+ audio_be_set_volume_out_lr(AudioBackend *be, SWVoiceOut *sw,
+--- a/audio/audio.c
++++ b/audio/audio.c
+@@ -37,6 +37,7 @@
+     QSIMPLEQ_HEAD_INITIALIZER(default_audiodevs);
+ 
+ uint8_t virarth_cd_mixer_l = 255, virarth_cd_mixer_r = 255;
++uint8_t virarth_fm_mixer_l = 255, virarth_fm_mixer_r = 255;
+ 
+ static AudioBackendClass *audio_be_class_by_name(const char *name)
+ {
+--- a/hw/audio/sb16.c
++++ b/hw/audio/sb16.c
+@@ -257,6 +257,9 @@
+ {
+     virarth_cd_mixer_l = sb16_level(s->mixer_regs[0x30], s->mixer_regs[0x36]);
+     virarth_cd_mixer_r = sb16_level(s->mixer_regs[0x31], s->mixer_regs[0x37]);
++    /* and the FM music (the AdLib next to it) the MIDI volume (34h/35h, SB Pro 26h) */
++    virarth_fm_mixer_l = sb16_level(s->mixer_regs[0x30], s->mixer_regs[0x34]);
++    virarth_fm_mixer_r = sb16_level(s->mixer_regs[0x31], s->mixer_regs[0x35]);
+ }
+ 
+ static void continue_dma8 (SB16State *s)
+@@ -1236,6 +1239,10 @@
+         s->mixer_regs[0x33] = ((val & 0x0f) << 4) | 0x08;
+         sb16_update_volume(s);
+         break;
++    case 0x26:      /* SB Pro MIDI (FM): sets 34h/35h */
++        s->mixer_regs[0x34] = (val & 0xf0) | 0x08;
++        s->mixer_regs[0x35] = ((val & 0x0f) << 4) | 0x08;
++        break;
+     case 0x28:      /* SB Pro CD: sets 36h/37h */
+         s->mixer_regs[0x36] = (val & 0xf0) | 0x08;
+         s->mixer_regs[0x37] = ((val & 0x0f) << 4) | 0x08;
+--- a/hw/audio/adlib.c
++++ b/hw/audio/adlib.c
+@@ -175,6 +175,10 @@
+     if (!(s->active && s->enabled) || !samples) {
+         return;
+     }
++    /* Virarth: at the level the SB16's mixer gives FM music (its MIDI and master volumes) */
++    audio_be_set_volume_out_lr(s->audio_be, s->voice,
++                               virarth_fm_mixer_l == 0 && virarth_fm_mixer_r == 0,
++                               virarth_fm_mixer_l, virarth_fm_mixer_r);
+ 
+     to_play = MIN (s->left, samples);
+     while (to_play) {

@@ -1,0 +1,12 @@
+/* NT 4.0's USER reads RCDATA 1 from the display driver at boot (the OEM info of Windows 3.x display drivers). Without it
+   USER works from whatever is on its stack: a caption 196101 pixels high, a border of 61440, and no window or dialog
+   can be seen. Nine words, the same as NT 4.0's own framebuf.dll; win32k reads them as below. Windows 2000 and XP don't
+   use it. */
+1 RCDATA
+BEGIN
+    17, 17,     /* not used for the metrics */
+    2, 2,       /* icon width, height: 64 / 2 = 32 (a value above 10 is taken as the size itself) */
+    1, 1,       /* cursor width, height: 32 / 1 = 32 */
+    0,
+    1, 1        /* border width, height (SM_CXBORDER, SM_CYBORDER) */
+END

@@ -3,12 +3,7 @@ using System.Text;
 
 namespace Virarth;
 
-/// <summary>
-/// The display's end of the pointer pipe (AgentBridge.PointerPipeName): moves the guest's pointer through the
-/// agent, for Windows NT 4.0, which has no absolute mouse of its own. Connects (and reconnects) by itself while
-/// it lives; Available says whether the agent takes the pointer right now. Moves are coalesced so a fast mouse
-/// doesn't fill COM1, button changes and wheel notches never are.
-/// </summary>
+/// <summary>Moves the guest's pointer through the agent (NT 4.0 has no absolute mouse); moves are coalesced.</summary>
 public sealed class AgentPointer : IDisposable
 {
     readonly string _vm;
@@ -17,7 +12,6 @@ public sealed class AgentPointer : IDisposable
     NamedPipeClientStream? _pipe;
     volatile bool _disposed;
 
-    /// <summary>Raised on a pool thread when Available changes.</summary>
     public event Action<bool>? AvailableChanged;
     public bool Available { get; private set; }
 
@@ -73,7 +67,7 @@ public sealed class AgentPointer : IDisposable
                 pipe.Dispose();
                 SetAvailable(false);
             }
-            if (!_disposed) Thread.Sleep(2000);   // no 'virarthctl start' serving it (yet), or an older one
+            if (!_disposed) Thread.Sleep(2000);
         }
     }
 

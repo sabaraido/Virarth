@@ -6,7 +6,6 @@ using System.Windows.Media;
 
 namespace Virarth.Gui;
 
-/// <summary>A VM's tab: its summary while stopped, its screen (QEMU's adopted window) while running.</summary>
 public partial class VmPage : UserControl
 {
     public VmItem Vm { get; }
@@ -21,24 +20,25 @@ public partial class VmPage : UserControl
         vm.PropertyChanged += Vm_PropertyChanged;
         ConsoleView.ModeChanged += (_, _) => PointerModeChanged?.Invoke(this, EventArgs.Empty);
         ConsoleView.GeometryChanged += (_, _) => OnGeometryChanged();
-        // The room changed (the window was fitted or resized): the bars may no longer be needed.
+        ConsoleView.FullScreenKey += (_, _) => FullScreenKey?.Invoke(this, EventArgs.Empty);
         ScreenArea.SizeChanged += (_, _) => UpdateScrollBars();
         Loaded += (_, _) => Sync();
     }
 
     public bool ShowingConsole => ConsoleView.Visibility == Visibility.Visible;
     public PointerMode PointerMode => ShowingConsole ? ConsoleView.Mode : PointerMode.None;
+    public bool MouseIntegration => ConsoleView.MouseIntegration;
+    public QmpClient? Qmp => ConsoleView.Qmp;
+    public int QemuProcessId => ConsoleView.QemuProcessId;
     public event EventHandler? PointerModeChanged;
 
-    /// <summary>The guest's resolution changed: the window may want to fit it.</summary>
+    public event EventHandler? FullScreenKey;
+
     public event EventHandler? GuestSizeChanged;
 
     public (int W, int H) GuestSize => ConsoleView.GuestSize;
 
-    /// <summary>The room for the screen in device pixels, including what the scroll bars take while shown.</summary>
-    /// Taken from the grid that holds the screen and both bars, whose size doesn't depend on the bars: adding
-    /// the bars to the screen's own (Win32) size counted them twice right after they appeared (the screen's
-    /// window hadn't shrunk yet), so the window was fitted a bar's width too small and the bars stayed.
+    /// <summary>Room for the screen incl. scroll bars, from the grid (adding bars to the Win32 size counted them twice).</summary>
     public (int W, int H) AreaSize
     {
         get
@@ -50,7 +50,6 @@ public partial class VmPage : UserControl
 
     void Vm_PropertyChanged(object? sender, PropertyChangedEventArgs e) => Sync();
 
-    /// <summary>Shows the screen once QEMU's window exists, the summary otherwise.</summary>
     public void Sync()
     {
         var wasConsole = ShowingConsole;
@@ -60,11 +59,10 @@ public partial class VmPage : UserControl
         Summary.Visibility = console ? Visibility.Collapsed : Visibility.Visible;
         if (console && !wasConsole && IsVisible) ConsoleView.FocusConsole();
         UpdateScrollBars();
-        // The first geometry arrives while adopting, before the screen is shown; report it once it is.
+        // The first geometry arrives before the screen is shown; report it once it is.
         if (console && !wasConsole) { _lastGuest = default; OnGeometryChanged(); }
     }
 
-    // ---- screen (always 1:1) ----
 
     (int, int) _lastGuest;
 
@@ -80,9 +78,8 @@ public partial class VmPage : UserControl
 
     void UpdateScrollBars()
     {
-        var (gw, gh) = ConsoleView.GuestSize;
-        // Decided on the whole room, not what is left beside scroll bars already shown: otherwise, once the
-        // window has grown to fit, the bars' own width keeps them there.
+        var (gw, gh) = ConsoleView.DisplaySize;
+        // Decide on the whole room, or the bars' own width keeps them shown after fitting.
         var (fw, fh) = AreaSize;
         var dpi = VisualTreeHelper.GetDpi(this);
         int bw = (int)Math.Round(SystemParameters.VerticalScrollBarWidth * dpi.DpiScaleX);
@@ -110,7 +107,6 @@ public partial class VmPage : UserControl
     void Scroll_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) =>
         ConsoleView.SetScroll((int)HScroll.Value, (int)VScroll.Value);
 
-    /// <summary>Puts the keyboard on the VM (when its tab is brought to the front).</summary>
     public void FocusConsole()
     {
         if (ShowingConsole) ConsoleView.FocusConsole();
@@ -118,12 +114,16 @@ public partial class VmPage : UserControl
 
     public void SendCtrlAltDel() => ConsoleView.SendCtrlAltDel();
 
-    /// <summary>Hands the VM's window back to the desktop (the GUI is closing, or the tab is).</summary>
     public void ReleaseConsole() => ConsoleView.Release();
 
     public void Relayout() => ConsoleView.Relayout();
 
-    /// <summary>The window QEMU should create its screen in (0 if WPF hasn't made it yet).</summary>
+    public bool Stretch
+    {
+        get => ConsoleView.Stretch;
+        set => ConsoleView.Stretch = value;
+    }
+
     public IntPtr ConsoleContainer => ConsoleView.ContainerHandle;
 
     void PowerOn_Click(object sender, RoutedEventArgs e) => _main.StartVm(Vm);

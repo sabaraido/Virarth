@@ -39,7 +39,7 @@ public partial class SnapshotsWindow : Window
         if (MessageBox.Show(this, $"ディスクを「{s.Tag}」（{s.Date:yyyy/MM/dd HH:mm}）の状態に戻しますか？\nそれ以降の変更は失われます。",
                 "スナップショット", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
         VmOps.LoadSnapshot(_name, s.Tag);
-        MessageBox.Show(this, $"「{s.Tag}」の状態に戻しました。", "スナップショット");
+        Refresh();
     }
 
     void Delete_Click(object sender, RoutedEventArgs e)

@@ -4,7 +4,6 @@ using System.Text;
 
 namespace Virarth.Gui;
 
-/// <summary>The Win32 calls needed to adopt QEMU's window into a tab.</summary>
 static partial class Native
 {
     public const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
@@ -22,6 +21,7 @@ static partial class Native
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int max);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    public static int ProcessOf(IntPtr h) { GetWindowThreadProcessId(h, out var pid); return (int)pid; }
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr SetParent(IntPtr child, IntPtr parent);
@@ -39,7 +39,6 @@ static partial class Native
         int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
     [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr h);
 
-    // Input for ConsoleHost
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] public static extern bool EnableWindow(IntPtr h, bool enable);
@@ -48,7 +47,7 @@ static partial class Native
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern IntPtr GetFocus();
 
-    // Low-level keyboard hook (keys Windows would otherwise act on itself, like the Windows key)
+    // Low-level keyboard hook (keys like the Windows key)
     public const int WH_KEYBOARD_LL = 13;
     [StructLayout(LayoutKind.Sequential)]
     public struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr extra; }
@@ -70,20 +69,14 @@ static partial class Native
 
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
 
-    /// <summary>
-    /// The window of the QEMU running this VM. QEMU titles it "QEMU (Virarth - name)" (GTK) or
-    /// "QEMU (Virarth - name-0)" (SDL), with " - Press ... to exit grab" added while the mouse is grabbed.
-    /// With <paramref name="parent"/>, only its child windows are searched: Virarth's QEMU creates its window
-    /// inside the tab's container when the GUI starts it (VIRARTH_PARENT_HWND); otherwise it is a top-level window.
-    /// </summary>
+    /// <summary>QEMU's window ("QEMU (Virarth - name[-0])"); with parent, only its children are searched.</summary>
     public static IntPtr FindQemuWindow(string vmName, IntPtr parent = default)
     {
         var found = IntPtr.Zero;
         var sb = new StringBuilder(256);
         EnumWindowsProc check = (h, _) =>
         {
-            // A child inside a hidden tab isn't "visible" yet, so its own WS_VISIBLE bit is what counts there
-            // (QEMU's hidden windows for its text consoles are children too, and never get that bit).
+            // A child in a hidden tab isn't "visible"; its own WS_VISIBLE bit counts (QEMU's text-console windows lack it).
             if (parent == IntPtr.Zero ? !IsWindowVisible(h) : (GetWindowLong(h, GWL_STYLE) & WS_VISIBLE) == 0) return true;
             sb.Clear();
             GetWindowText(h, sb, sb.Capacity);

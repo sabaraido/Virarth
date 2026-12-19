@@ -5,4 +5,5 @@ bios-256k.bin           pc machine BIOS (SeaBIOS)
 vgabios-cirrus.bin      -vga cirrus (Windows 95 and later)
 vgabios-stdvga.bin      -vga std (Windows 3.1, and VMs switched to std for the Tools display driver)
 efi-pcnet.rom           pcnet NIC option ROM; QEMU refuses to start a PCI NIC whose ROM is missing
+efi-rtl8139.rom         rtl8139 NIC option ROM (Windows XP)
 kvmvapic.bin            VMs with an APIC (NT 4.0, 2000) load it

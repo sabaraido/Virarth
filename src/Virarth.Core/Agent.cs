@@ -8,14 +8,7 @@ using System.Windows.Forms;
 
 namespace Virarth;
 
-/// <summary>
-/// Host side of the guest agent (agent\virarthagent.c). Runs inside 'virarthctl start' for as long as QEMU runs:
-/// talks to the agent over COM1 (a local TCP socket), keeps the clipboards in sync, sets the guest clock,
-/// and serves 'virarthctl shutdown' over a named pipe.
-/// </summary>
-/// <param name="qmpPort">QMP monitor kept for this process (CD changes); see QmpCommand.</param>
-/// <param name="share">The shared folder's server: the agent is told to map it to a drive letter.</param>
-/// <param name="dos">MS-DOS' side (VIRSF): shuts the VM down when no Windows agent is connected.</param>
+/// <summary>Host side of the guest agent over COM1: clipboard, clock, shutdown, standby and the control pipe.</summary>
 public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpPort = null,
                                 SmbServer? share = null, DosShareServer? dos = null)
 {
@@ -28,8 +21,8 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
     StreamWriter? _writer;
     string? _hello;
     Encoding _guestEncoding = Encoding.Latin1;
-    string? _lastClip;                       // last text synced in either direction
-    string? _pendingHostClip;                // guest text waiting to be put on the host clipboard
+    string? _lastClip;
+    string? _pendingHostClip;
     string[]? _awaited;                      // prefixes of the agent's answer that Ask waits for
     string? _answer;
     long? _shutdownAskedAt;                  // when 'virarthctl shutdown' asked (Environment.TickCount64)
@@ -38,29 +31,42 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
 
     public static string PipeName(string vm) => $"virarth-{vm.ToLowerInvariant()}";
 
-    /// <summary>
-    /// The Virarth Tools release users see. The agent's own number in HELLO (11, 15, 16, ...) stays internal: the
-    /// host uses it to know what an agent can do (OptionsAgent). Every agent up to the first beta is "B 1.0"
-    /// (decided with the user, so nobody wonders what "Tools 12" was).
-    /// </summary>
-    public const string ToolsRelease = "B 1.0";
+    /// <summary>Tools release shown to users; the agent's HELLO number stays internal (OptionsAgent). Agents up to 22 are "B 1.0".</summary>
+    public const string ToolsRelease = "B 2.0";
 
-    /// <summary>What to show for an agent's HELLO ("virarth-agent 16 4.0.1381 932 res mouse"), without its
-    /// internal number: "Virarth Tools B 1.0 (Windows 4.0.1381)".</summary>
+    /// <summary>The Windows agent on this host's Tools CD (agent\virarthagent.c AGENT_VERSION).</summary>
+    public const int LatestAgent = 26;
+
+    /// <summary>A Windows 9x / NT agent older than the one on this host's Tools CD.</summary>
+    public static bool Outdated(string hello) =>
+        hello.Split(' ') is [var kind, var ver, ..] && (kind == "kobox-agent"
+            || kind == "virarth-agent" && !hello.Split(' ').Contains("win16") && int.TryParse(ver, out var n) && n < LatestAgent);
+
+    /// <summary>The MS-DOS / Windows 3.1 Tools carry no version, so they count as the current release.</summary>
+    public static string ReleaseOf(string hello)
+    {
+        var parts = hello.Split(' ');
+        if (parts.Length > 1 && parts[0] == "virarth-agent" && !parts.Contains("win16")
+            && int.TryParse(parts[1], out var n) && n < 23)
+            return "B 1.0";
+        if (parts[0] == "kobox-agent") return "B 1.0";
+        return ToolsRelease;
+    }
+
+    /// <summary>What to show for an agent's HELLO ("virarth-agent 23 5.1.2600 932 res"), without its internal
+    /// number: "Virarth Tools B 2.0 (Windows 5.1.2600)".</summary>
     public static string DescribeAgent(string hello)
     {
         if (hello == DosAgent) return $"Virarth Tools {ToolsRelease} (MS-DOS)";
         var parts = hello.Split(' ');
         var win = parts.Length > 2 ? parts[2] : null;
-        return $"Virarth Tools {ToolsRelease}" + (win is null ? "" : $" (Windows {win})");
+        return $"Virarth Tools {ReleaseOf(hello)}" + (win is null ? "" : $" (Windows {win})");
     }
 
-    /// <summary>
-    /// The pointer pipe, for a display (the GUI) that moves the guest's pointer through the agent: Windows NT 4.0
-    /// has no absolute mouse of its own (no vmmouse driver, no USB). This side writes "ptr 1" while the agent takes
-    /// the pointer and "ptr 0" while it doesn't (logon screen, locked, no agent); the display writes
-    /// "m &lt;x&gt; &lt;y&gt; &lt;buttons&gt; [&lt;wheel&gt;]" with x and y 0..65535 across the guest's screen.
-    /// </summary>
+    public const string ReleaseName = "Virarth Beta 2.0 Critical Soaring";
+
+    /// <summary>Pipe for moving the NT 4.0 pointer through the agent: this side writes "ptr 1"/"ptr 0", the display
+    /// writes "m &lt;x&gt; &lt;y&gt; &lt;buttons&gt; [&lt;wheel&gt;]" with x and y 0..65535.</summary>
     public static string PointerPipeName(string vm) => PipeName(vm) + "-ptr";
 
     bool _ptr;                               // the agent said PTR 1 since its last HELLO
@@ -85,9 +91,8 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
         {
             try
             {
-                // Asynchronous (overlapped): one thread reads while others write ("ptr 0" from SetPointer). On a
-                // synchronous handle Windows runs one I/O at a time, so that write waited behind the pending read
-                // for good, and 'virarthctl start' never ended after QEMU exited.
+                // Overlapped: on a synchronous handle a write waits behind the pending read for good,
+                // and 'virarthctl start' never ended after QEMU exited.
                 using var pipe = new NamedPipeServerStream(PointerPipeName(vmName), PipeDirection.InOut, 1,
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
                 pipe.WaitForConnection();
@@ -115,17 +120,22 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
         }
     }
 
+    /// <summary>Restart QEMU on the std VGA when the guest powers off (agent's "stdvga").</summary>
+    public bool RestartForDisplay { get; private set; }
+
+    /// <summary>Saves for standby and quits QEMU: null when done, else why not.</summary>
+    public Func<string?>? StandbyRequested { get; set; }
+
+    /// <summary>Why standby is impossible now, or null; the agent asks before Windows stands by ("STANDBY?").</summary>
+    public Func<string?>? StandbyBlocked { get; set; }
+
     bool _rebootIsPowerOff;
 
-    /// <summary>
-    /// While a shutdown Virarth asked for is under way, a guest reset powers the VM off (QMP set-action). The agent
-    /// asks Windows to shut down and power off; Windows NT 4.0's HAL has no power-off and resets instead, so the VM
-    /// came straight back up after "it is now safe to turn off your computer". Undone when the agent says HELLO
-    /// again or two minutes later while Windows is still up (the shutdown was cancelled), so the guest's own
-    /// restarts stay restarts.
-    /// </summary>
+    /// <summary>During a shutdown Virarth asked for, a guest reset powers the VM off (NT 4.0's HAL resets instead of
+    /// powering off). Undone on HELLO or after two minutes.</summary>
     void RebootIsPowerOff(bool on)
     {
+        if (!on && RestartForDisplay) return;    // any restart now is the one onto the std VGA
         if (qmpPort is not { } q || _rebootIsPowerOff == on) return;
         _rebootIsPowerOff = on;
         var error = QmpCommand.Execute(q, "set-action", new JsonObject { ["reboot"] = on ? "shutdown" : "reset" });
@@ -147,8 +157,8 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
         var clip = new Thread(ClipboardLoop) { IsBackground = true };
         clip.SetApartmentState(ApartmentState.STA);
         clip.Start();
-        new Thread(ControlLoop) { IsBackground = true }.Start();
-        new Thread(PointerLoop) { IsBackground = true }.Start();
+        (_control = new Thread(ControlLoop) { IsBackground = true }).Start();
+        (_pointer = new Thread(PointerLoop) { IsBackground = true }).Start();
 
         while (!qemu.HasExited)
         {
@@ -171,6 +181,15 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
             }
             if (!qemu.HasExited) Thread.Sleep(500);
         }
+    }
+
+    /// <summary>After a resume: asks for HELLO again (TIME, share). The empty line ends a HELLO? cut off by the state load.</summary>
+    public void Resumed()
+    {
+        Send("");
+        // Windows 9x's agent waits inside its own suspend for this.
+        Send("STANDBY resumed");
+        Send("HELLO?");
     }
 
     void Send(string line)
@@ -205,8 +224,7 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
         }
     }
 
-    /// <summary>Sends a command and waits for the agent's line that starts with one of the prefixes;
-    /// null when none comes in time. One at a time: only the control pipe's thread asks.</summary>
+    /// <summary>Sends a command and waits for a line starting with one of the prefixes; null on timeout.</summary>
     string? Ask(string line, int timeoutMs, params string[] prefixes)
     {
         lock (_lock) { _awaited = prefixes; _answer = null; }
@@ -230,6 +248,8 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
                 Monitor.PulseAll(_lock);
             }
         }
+        // NT 4.0 probes COM1 for a serial mouse at boot: HELLO may come after that.
+        if (line.IndexOf("HELLO virarth-agent ", StringComparison.Ordinal) is var h and > 0) line = line[h..];
         var (cmd, arg) = line.IndexOf(' ') is var i and >= 0 ? (line[..i], line[(i + 1)..]) : (line, "");
         switch (cmd)
         {
@@ -242,19 +262,31 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
                 lock (_lock) _hello = arg;
                 SetPointer(false);          // agent 16 on NT follows its HELLO with PTR
                 Console.WriteLine($"agent: connected ({arg}), clipboard sync on");
-                RebootIsPowerOff(false);    // Windows came back: a shutdown asked for earlier didn't happen
-                // The guest's Windows is installed (with the Tools): the next boots can drop Setup-only options.
+                // Windows came back: a shutdown asked for earlier didn't happen. Not the NT service's HELLO: NT 4.0
+                // logs the user off on its way down, and the service takes over before the restart.
+                if (!arg.EndsWith(" logon")) RebootIsPowerOff(false);
                 try
                 {
                     var vm = VmStore.Load(vmName);
-                    // "fastcpu": Windows 95's fast-CPU bugs are patched on disk, the next start may run at full speed
-                    // (Presets.SpeedCap). Follows every HELLO: the agent patches again if Windows put a file back.
-                    var fastCpu = parts.Contains("fastcpu");
-                    if (!vm.Installed || vm.FastCpuFixed != fastCpu)
+                    // "fastcpu": Windows 95's fast-CPU bugs are patched on disk (Presets.SpeedCap). Trusted only from agent 19,
+                    // which also patches SYSTEM\VMM32\IOS.VXD.
+                    var fastCpu = parts.Contains("fastcpu") && parts.Length > 1 && int.TryParse(parts[1], out var agentVersion) && agentVersion >= 19;
+                    // "stdvga": the Tools set up a std VGA driver; QEMU starts again with it after the power-off (RestartForDisplay).
+                    var stdVga = parts.Contains("stdvga") && Presets.HasStdVgaDriver(vm.Preset) && vm.Vga != "std";
+                    if (!vm.Installed || vm.FastCpuFixed != fastCpu || stdVga)
                     {
                         vm.Installed = true;
                         vm.FastCpuFixed = fastCpu;
+                        if (stdVga) vm.Vga = "std";
                         VmStore.Save(vm);
+                    }
+                    if (stdVga)
+                    {
+                        RestartForDisplay = true;
+                        // NT 4.0's HAL can't power off and resets instead: that reboot ends QEMU too, for the restart.
+                        RebootIsPowerOff(true);
+                        Console.WriteLine("agent: the display driver is set up: VGA std from the next start");
+                        Send("VGA std");
                     }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or VirarthException) { }
@@ -273,7 +305,7 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
                 var text = _guestEncoding.GetString(Convert.FromBase64String(arg));
                 lock (_lock)
                 {
-                    // Empty text would only wipe what the host had (older agents sent it).
+                    // Empty text would only wipe the host's clipboard.
                     if (text.Length == 0 || text == _lastClip) break;
                     _lastClip = _pendingHostClip = text;
                 }
@@ -282,14 +314,29 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
             case "RX":
                 _rx.Set();
                 break;
+            // Windows 9x "Stand by" / "Suspend" through APM: STANDBY? asks first, then the agent waits while the VM is saved.
+            case "STANDBY?":
+            {
+                var why = StandbyRequested is null ? "standby is not possible here." : StandbyBlocked?.Invoke();
+                if (why is not null) Console.WriteLine($"agent: Windows asked to stand by; not possible: {why}");
+                Send(why is null ? "STANDBY ok" : $"STANDBY no {why}");
+                break;
+            }
+            case "STANDBY" when arg == "go":
+                Console.WriteLine($"virarth: {DateTime.Now:HH:mm:ss} Windows is standing by");
+                new Thread(() =>
+                {
+                    var error = StandbyRequested is { } standby ? standby() : "standby is not possible here.";
+                    if (error is not null) Send($"STANDBY failed {error}");
+                }) { IsBackground = true }.Start();
+                break;
             case "PTR":
                 SetPointer(arg == "1");
                 break;
             case "BYE":
             {
-                // The Windows 3.1 agent: Windows is ending (every program agreed) and goes back to DOS, which has
-                // no way to power off. If 'virarthctl shutdown' asked for this, turn the VM off once DOS is back at
-                // its prompt; if the user left Windows themselves, the VM keeps running in DOS.
+                // The Windows 3.1 agent: Windows goes back to DOS, which can't power off; if 'virarthctl shutdown' asked,
+                // power off once DOS is back at its prompt.
                 lock (_lock) _hello = null;
                 if (_shutdownAskedAt is { } asked && Environment.TickCount64 - asked < 120_000)
                 {
@@ -309,6 +356,9 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
                 break;
             case "ERR":
                 Console.Error.WriteLine($"agent: {line}");
+                // Windows 2000 / XP reached the host's own file sharing on port 445 (agent 23 turns that off at boot).
+                if (arg == "SHARE 64")
+                    Console.Error.WriteLine("agent: the shared folder needs Virarth Tools B 2.0 (install it again) and one restart of Windows");
                 break;
         }
     }
@@ -327,8 +377,7 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
                 lock (_lock) toHost = _pendingHostClip;
                 if (toHost is not null)
                 {
-                    // Taken off the queue only once it is on the host clipboard: when another program has the
-                    // clipboard open, SetText throws and this tries again next tick (the guest's copy was lost).
+                    // Dequeued only once set: SetText throws while another program has the clipboard open.
                     Clipboard.SetText(toHost);
                     lock (_lock) if (ReferenceEquals(_pendingHostClip, toHost)) _pendingHostClip = null;
                     seq = GetClipboardSequenceNumber();
@@ -355,10 +404,8 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
         }
     }
 
-    // Serves one-line requests from other virarthctl processes (CLI or GUI): "shutdown", "status", "kill",
-    // "cd <ISO path>", "eject", "floppy <image path>",
-    // "eject-floppy", and for the Tools options
-    // "options" (answers "opts mouse=1 clip=1 ...") and "set <option> <0|1>" (answers "ok [restart]").
+    // Control pipe: shutdown, status, kill, standby, cd/cd2 <path>, eject/eject2, floppy/floppyb <path>,
+    // eject-floppy/eject-floppyb, options, set <option> <0|1>.
     void ControlLoop()
     {
         while (!qemu.HasExited)
@@ -373,25 +420,46 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
                 lock (_lock) hello = _hello;
 
                 var request = reader.ReadLine();
-                if ((request?.StartsWith("cd ") == true || request == "eject") && qmpPort is { } qmp)
+                // "cd2 <ISO>" / "eject2": the second CD drive.
+                if ((request?.StartsWith("cd ") == true || request?.StartsWith("cd2 ") == true || request is "eject" or "eject2") && qmpPort is { } qmp)
                 {
-                    var iso = request == "eject" ? null : request[3..];
-                    var error = QmpCommand.ChangeCd(qmp, iso);
-                    Console.WriteLine(error is null ? $"virarth: CD {(iso is null ? "ejected" : $"changed to {iso}")}" : $"virarth: CD change failed: {error}");
+                    var drive = request is "eject2" || request.StartsWith("cd2 ") ? 1 : 0;
+                    var iso = request.StartsWith("eject") ? null : request[(request.IndexOf(' ') + 1)..];
+                    var error = QmpCommand.ChangeCd(qmp, iso, drive);
+                    Console.WriteLine(error is null ? $"virarth: CD {drive + 1} {(iso is null ? "ejected" : $"changed to {iso}")}" : $"virarth: CD change failed: {error}");
                     writer.WriteLine(error is null ? "ok" : $"error {error}");
                     continue;
                 }
-                if ((request?.StartsWith("floppy ") == true || request == "eject-floppy") && qmpPort is { } fdQmp)
+                // "floppyb <image>" / "eject-floppyb": drive B:.
+                if ((request?.StartsWith("floppy ") == true || request?.StartsWith("floppyb ") == true || request is "eject-floppy" or "eject-floppyb")
+                    && qmpPort is { } fdQmp)
                 {
-                    var image = request == "eject-floppy" ? null : request[7..];
-                    var error = QmpCommand.ChangeFloppy(fdQmp, image);
-                    Console.WriteLine(error is null ? $"virarth: floppy {(image is null ? "ejected" : $"changed to {image}")}" : $"virarth: floppy change failed: {error}");
+                    var drive = request is "eject-floppyb" || request.StartsWith("floppyb ") ? 1 : 0;
+                    var image = request.StartsWith("eject") ? null : request[(request.IndexOf(' ') + 1)..];
+                    var error = QmpCommand.ChangeFloppy(fdQmp, image, drive);
+                    Console.WriteLine(error is null ? $"virarth: floppy {(drive == 1 ? "B:" : "A:")} {(image is null ? "ejected" : $"changed to {image}")}" : $"virarth: floppy change failed: {error}");
                     writer.WriteLine(error is null ? "ok" : $"error {error}");
+                    continue;
+                }
+                // "res fit <w> <h>": the guest switches to its largest mode that fits (the GUI's full screen).
+                if (request?.StartsWith("res fit ") == true)
+                {
+                    if (hello is null || !hello.Split(' ').Contains("res")) { writer.WriteLine("no-agent"); continue; }
+                    var answer = Ask("RES FIT " + request[8..], 8000, "OK RES", "ERR RES");
+                    Console.WriteLine($"agent: {answer ?? "no answer to RES"}");
+                    writer.WriteLine(answer is not null && answer.StartsWith("OK") ? "ok " + answer[6..].Trim() : "error " + (answer ?? "no answer"));
                     continue;
                 }
                 if (request == "options" || request?.StartsWith("set ") == true)
                 {
                     writer.WriteLine(ToolsOptionRequest(request, hello));
+                    continue;
+                }
+                if (request == "standby")
+                {
+                    // Answered once the state is saved (or not): a second or so per hundred MB of guest memory in use.
+                    var error = StandbyRequested is { } standby ? standby() : "standby is not possible here";
+                    writer.WriteLine(error is null ? "ok" : $"error {error}");
                     continue;
                 }
                 switch (request)
@@ -406,8 +474,7 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
                     case "status" when hello is not null:
                         writer.WriteLine($"agent {hello}");
                         break;
-                    // MS-DOS without Windows: VIRSF asks once a second from DOS' prompt, then writes DOS' buffers
-                    // and says BYE (DosShareServer powers off).
+                    // MS-DOS without Windows: VIRSF polls once a second, flushes and says BYE (DosShareServer powers off).
                     case "shutdown" when dos?.DosListening == true:
                         Console.WriteLine("virarth: guest shutdown requested (MS-DOS)");
                         dos.RequestShutdown();
@@ -419,13 +486,10 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
                     case "kill":
                         Console.WriteLine("virarth: power off requested (kill)");
                         writer.WriteLine("ok");
-                        // Like pulling the plug for the guest, but QEMU quits by itself first. A killed QEMU loses
-                        // nothing on a VRD disk, but on a qcow2 disk (VMs made before VRD) it loses the metadata it
-                        // hasn't written out yet, and with it writes the guest already made.
+                        // QEMU quits by itself first: a killed QEMU can lose unwritten qcow2 metadata.
                         var quitError = qmpPort is { } quitQmp ? QmpCommand.Execute(quitQmp, "quit") : "no QMP monitor";
                         if (!qemu.WaitForExit(qmpPort is null ? 0 : 30000))
                         {
-                            // Logged, since this is the one way Virarth itself can lose the guest's writes.
                             Console.WriteLine($"virarth: QEMU did not quit ({quitError ?? "no exit in 30 s"}); killing it, unsaved disk writes may be lost");
                             try { qemu.Kill(); } catch (InvalidOperationException) { }   // already gone
                         }
@@ -438,6 +502,28 @@ public sealed class AgentBridge(string vmName, int port, Process qemu, int? qmpP
             catch (IOException) { }
         }
     }
+
+    /// <summary>After QEMU exited: ends the pipe threads so a restarted QEMU's bridge gets the pipes. Returns once
+    /// they ended, since they read qemu.HasExited.</summary>
+    public void Release()
+    {
+        foreach (var (name, thread) in new[] { (PipeName(vmName), _control), (PointerPipeName(vmName), _pointer) })
+        {
+            if (thread is null) continue;
+            for (var i = 0; i < 10 && thread.IsAlive; i++)
+            {
+                try
+                {
+                    using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut);
+                    client.Connect(500);
+                }
+                catch (Exception e) when (e is IOException or TimeoutException or UnauthorizedAccessException) { }
+                thread.Join(500);
+            }
+        }
+    }
+
+    Thread? _control, _pointer;
 
     /// <summary>The first agent that keeps options (OPTS and SET).</summary>
     public const int OptionsAgent = 11;

@@ -1,14 +1,5 @@
-; VIRHLT.VXD - ring 0 helpers for the Virarth agent, loaded as a dynamic VxD
-; (CreateFile "\\.\...\VIRHLT.VXD") and called through DeviceIoControl:
-;
-;   VIRHLT_IDLE      Halts the virtual CPU until the next interrupt (timer, keyboard, disk...).
-;                      The agent calls it from an idle-priority thread, so QEMU (started with
-;                      -icount ...,sleep=on) sleeps on the host while Windows has nothing to do.
-;   VIRHLT_BACKDOOR  One call to QEMU's VMware backdoor port (used for the vmmouse absolute
-;                      pointer). In: EBX, ECX (command). Out: EAX, EBX, ECX, EDX.
-;
-; Built with Open Watcom (wasm + wlink "format windows vxd dynamic"); see build.ps1.
-; Needs no DDK: the device descriptor block below follows the Windows 98 DDK's VMM.INC.
+; VIRHLT.VXD: dynamic VxD for the agent. IDLE halts until the next interrupt; BACKDOOR is one
+; VMware backdoor call (in: EBX, ECX; out: EAX, EBX, ECX, EDX). DDB layout follows VMM.INC.
 
         .386p
 
@@ -52,9 +43,7 @@ VIRHLT_DDB label dword
         dd      'Rsv2'                  ; DDB_Reserved2
         dd      'Rsv3'                  ; DDB_Reserved3
 
-; VMM control procedure: EAX = system control message.
-; For W32_DEVICEIOCONTROL, ESI points to a DIOCParams.
-; Every other message (dynamic init/exit, DIOC_OPEN, DIOC_CLOSEHANDLE) just succeeds.
+; EAX = control message; for W32_DEVICEIOCONTROL, ESI points to a DIOCParams. Others just succeed.
 Control proc near
         cmp     eax, W32_DEVICEIOCONTROL
         jne     done

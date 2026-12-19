@@ -1,23 +1,6 @@
 /*
- * Virarth Tools for MS-DOS and Windows 3.1: INSTALL.EXE on the Tools floppy.
- *
- *   INSTALL        copy the drivers to C:\VIRARTH and set up CONFIG.SYS, AUTOEXEC.BAT and SYSTEM.INI
- *   INSTALL /U     undo those changes (the files in C:\VIRARTH stay)
- *
- * What it sets up:
- *   - the CD drive: XCDROM.SYS (Jack R. Ellis' GPL ATAPI driver) in CONFIG.SYS, and the DOS's own MSCDEX
- *     (or FreeDOS' SHSUCDX) in AUTOEXEC.BAT with the same device name, VIRCD001
- *   - mouse integration: VBADOS' VBMOUSE.EXE in AUTOEXEC.BAT (it talks to QEMU's vmmouse, so the pointer
- *     follows the host's), and in Windows 3.1 its VBMOUSE.DRV as mouse.drv
- *   - Windows 3.1's display: WINVBE (GPL VBE driver) as display.drv when the VM has QEMU's standard VGA
- *   - Windows 3.1's sound: Windows' own Sound Blaster 1.5 and Ad Lib drivers for QEMU's sb16 and adlib, taken
- *     from the user's Windows CD or disks
- *
- * Lines it adds always name C:\VIRARTH\ or VIRCD001, which is how it finds them again. Mouse drivers it
- * turns off are kept as "REM VIRARTH: <line>". The first install saves the original files in C:\VIRARTH
- * as *.ORG. Messages are plain ASCII so they show on any DOS, Japanese DOS/V included.
- *
- * Built with Open Watcom (wcl -bt=dos -ml); see build.ps1.
+ * Virarth Tools INSTALL.EXE for MS-DOS and Windows 3.1 (INSTALL /U undoes it).
+ * Lines it adds name C:\VIRARTH\ or VIRCD001, which is how it finds them again.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,10 +17,8 @@
 #define MAX_FILE 32000
 #define OFF_MARK "REM VIRARTH: "
 
-static const char *g_from;                  /* folder INSTALL.EXE runs from, with a trailing '\' */
+static const char *g_from;                  /* with a trailing '\' */
 static char g_fromBuf[80];
-
-/* ---- small helpers ---- */
 
 static const char *stristr(const char *s, const char *what)
 {
@@ -68,19 +49,13 @@ static int copy_file(const char *from, const char *to)
     return ok;
 }
 
-/* ---- text files as lines ---- */
-
 typedef struct {
-    char *text;                             /* the file's bytes, lines cut at '\n' */
+    char *text;
     const char *line[MAX_LINES];
     int count;
 } Lines;
 
-/*
- * Reads a text file into lines (CR/LF and a trailing ^Z dropped). A missing file is empty. A file that holds
- * zero bytes is refused: the disk lost its data (as when QEMU was killed before writing it out), and editing
- * it would write back an empty file over what may still be recoverable.
- */
+/* A missing file is empty; one holding zero bytes is refused (lost data, not to be overwritten). */
 static int read_lines(const char *path, Lines *f)
 {
     FILE *in;
@@ -107,7 +82,7 @@ static int read_lines(const char *path, Lines *f)
     if (eof != NULL) *eof = 0;
     for (p = f->text; *p; ) {
         char *end = strchr(p, '\n');
-        if (f->count == MAX_LINES - 32) {          /* room for the lines we add */
+        if (f->count == MAX_LINES - 32) {
             printf("%s has too many lines to edit.\n", path);
             return 0;
         }
@@ -145,7 +120,6 @@ static void remove_line(Lines *f, int at)
     f->count--;
 }
 
-/* A line this installer added. */
 static int ours(const char *s)
 {
     return strnicmp(s, OFF_MARK, strlen(OFF_MARK)) != 0
@@ -187,14 +161,11 @@ static void command_name(const char *s, char *name, int size)
     name[n] = 0;
 }
 
-/* ---- what to set up ---- */
+static char g_cdex[80];
+static int g_ownCdex;                       /* the Tools' own SHSUCDX */
+static char g_win[80];
 
-static char g_cdex[80];                     /* MSCDEX or SHSUCDX to load, empty if none */
-static int g_ownCdex;                       /* g_cdex is the Tools' own SHSUCDX (copied to DEST) */
-static char g_win[80];                      /* the Windows 3.x folder, empty if none */
-
-/* The DOS's own MSCDEX (or FreeDOS' SHSUCDX); without one, the SHSUCDX on the Tools floppy (FreeDOS' MSCDEX
-   substitute, which works with XCDROM.SYS the same way). */
+/* The DOS's own MSCDEX (or FreeDOS' SHSUCDX), else the SHSUCDX on the Tools floppy. */
 static void find_cdex(void)
 {
     static const char *const paths[] = {
@@ -214,7 +185,6 @@ static void find_cdex(void)
     }
 }
 
-/* Windows 3.x: a folder with WIN.COM and SYSTEM.INI, C:\WINDOWS or one on the PATH. */
 static void find_windows(void)
 {
     char path[200], test[100];
@@ -232,7 +202,7 @@ static void find_windows(void)
         if (!exists(test)) continue;
         sprintf(test, "%s\\SYSTEM.INI", dir);
         if (!exists(test)) continue;
-        /* Windows 95 and later also have WIN.COM; their COMMAND folder gives them away. */
+        /* Windows 95+: has a COMMAND folder */
         sprintf(test, "%s\\COMMAND", dir);
         if (exists(test)) continue;
         strcpy(g_win, dir);
@@ -240,14 +210,7 @@ static void find_windows(void)
     }
 }
 
-/* ---- CONFIG.SYS ---- */
-
-/*
- * Earlier Tools turned EMS off: EMM386's line was kept as "REM VIRARTH: ..." with a NOEMS copy right after it,
- * because the boot hung once the Japanese IME (MSIMEK.SYS) used EMS. That was a bug in QEMU's emulated CPU (a
- * 16-bit jmp whose IP wraps past 0 ran from the wrong address), fixed in the QEMU that comes with Virarth. So
- * EMS is left on now, and an EMM386 line we turned off before is put back, on install as on uninstall.
- */
+/* Older Tools turned EMM386 off (REM + a NOEMS copy); put the original line back. */
 static int emm386_line(const char *s)
 {
     return stristr(s, "EMM386.EXE") != NULL && strnicmp(s, "REM", 3) != 0;
@@ -265,11 +228,7 @@ static void restore_emm386(Lines *f, int install)
     }
 }
 
-/*
- * The shared folder (VIRSF) takes the last free drive letter, so CONFIG.SYS gets LASTDRIVE=Z. That line can't
- * name C:\VIRARTH like our other lines, so DEST\LASTDRV.INI says we added it; a lower LASTDRIVE the user had is
- * kept as "REM VIRARTH: ..." and comes back with INSTALL /U.
- */
+/* LASTDRIVE=Z (for VIRSF) can't name C:\VIRARTH, so LASTDRV.INI records that we added it. */
 #define LASTDRV_FILE DEST "\\LASTDRV.INI"
 
 static int lastdrive_line(const char *s)
@@ -304,7 +263,7 @@ static int edit_config(int install, int cd)
         remove(LASTDRV_FILE);
         return write_lines("C:\\CONFIG.SYS", &f);
     }
-    /* With a startup menu ([menu], [common], ...) only [common] applies to every choice. */
+    /* with a startup menu, only [common] applies to every choice */
     for (i = 0; i < f.count; i++) {
         if (f.line[i][0] == '[') sections = 1;
         if (lastdrive_line(f.line[i])) have = i;
@@ -328,8 +287,6 @@ static int edit_config(int install, int cd)
     return write_lines("C:\\CONFIG.SYS", &f);
 }
 
-/* ---- AUTOEXEC.BAT ---- */
-
 static int edit_autoexec(int install, int cd)
 {
     static char cdex[100];
@@ -341,7 +298,6 @@ static int edit_autoexec(int install, int cd)
     if (!read_lines("C:\\AUTOEXEC.BAT", &f)) return 0;
     remove_ours(&f, !install);
     if (install) {
-        /* Other mouse drivers would fight VBMOUSE over the mouse. */
         for (i = 0; i < f.count && offs < MAX_LINES / 4; i++) {
             command_name(f.line[i], name, sizeof name);
             if (stricmp(name, "MOUSE") == 0 || stricmp(name, "MOUSE.COM") == 0 || stricmp(name, "MOUSE.EXE") == 0
@@ -351,23 +307,21 @@ static int edit_autoexec(int install, int cd)
                 printf("Turned off the other mouse driver in AUTOEXEC.BAT: %s\n", f.line[i] + strlen(OFF_MARK));
             }
         }
-        /* Right after "@ECHO OFF" and PATH/PROMPT/SET lines, before anything that could start Windows. */
+        /* after @ECHO/PATH/PROMPT/SET, before anything that could start Windows */
         while (at < f.count && (strnicmp(f.line[at], "@ECHO", 5) == 0 || strnicmp(f.line[at], "PATH", 4) == 0
                                 || strnicmp(f.line[at], "PROMPT", 6) == 0 || strnicmp(f.line[at], "SET ", 4) == 0))
             at++;
         insert_line(&f, at, DEST "\\VBMOUSE.EXE");
         if (cd) {
-            sprintf(cdex, "%s /D:" CD_NAME "%s", g_cdex, g_ownCdex ? " /Q" : "");   /* /Q: no SHSUCDX banner */
+            sprintf(cdex, "%s /D:" CD_NAME "%s", g_cdex, g_ownCdex ? " /Q" : "");
             insert_line(&f, at, cdex);
         }
-        /* After the CD driver, so the CD keeps its letter and the shared folder takes the last one. /Q: quiet,
-           also when the VM shares no folder (then VIRSF just doesn't load). */
+        /* after the CD driver, so the shared folder takes the last letter */
         insert_line(&f, at + (cd ? 2 : 1), DEST "\\VIRSF.EXE /Q");
     }
     return write_lines("C:\\AUTOEXEC.BAT", &f);
 }
 
-/* Another CD driver is already set up in AUTOEXEC.BAT (an MSCDEX line that isn't ours). */
 static int other_cdex(void)
 {
     Lines f;
@@ -382,10 +336,7 @@ static int other_cdex(void)
     return found;
 }
 
-/* ---- SYSTEM.INI ---- */
-
-/* The line is the [section] header (case-insensitive). Spaces may follow: Japanese Windows 3.1's
-   Setup writes "[boot]" with 11 trailing spaces. */
+/* Japanese Windows 3.1 Setup writes "[boot]" with trailing spaces. */
 static int is_section(const char *s, const char *section)
 {
     size_t n = strlen(section);
@@ -395,7 +346,6 @@ static int is_section(const char *s, const char *section)
     return *s == 0;
 }
 
-/* Sets key=value in [section] (case-insensitive); returns the old value in old (empty if none). */
 static void ini_set(Lines *f, const char *section, const char *key, const char *value, char *line, char *old)
 {
     int i, in = 0, end = -1;
@@ -417,10 +367,9 @@ static void ini_set(Lines *f, const char *section, const char *key, const char *
             return;
         }
     }
-    if (in) insert_line(f, end < 0 ? f->count : end, line);   /* the section had no such key */
+    if (in) insert_line(f, end < 0 ? f->count : end, line);
 }
 
-/* Index of the [section] header, or -1. */
 static int find_section(const Lines *f, const char *section)
 {
     int i;
@@ -429,7 +378,6 @@ static int find_section(const Lines *f, const char *section)
     return -1;
 }
 
-/* Index of the line in [section] that reads s (case-insensitive, spaces around '=' ignored), or -1. */
 static int find_in_section(const Lines *f, const char *section, const char *s)
 {
     int i = find_section(f, section);
@@ -447,13 +395,11 @@ static int find_in_section(const Lines *f, const char *section, const char *s)
     return -1;
 }
 
-/* Adds the line s at the end of [section] unless it is there (several "device=" lines can't use ini_set). */
 static void ini_add(Lines *f, const char *section, const char *s)
 {
     int i = find_section(f, section);
     if (i < 0 || find_in_section(f, section, s) >= 0) return;
     for (i++; i < f->count && f->line[i][0] != '['; i++) ;
-    /* before the blank lines that end the section */
     while (i > 0 && f->line[i - 1][0] == 0) i--;
     insert_line(f, i, s);
 }
@@ -464,8 +410,7 @@ static void ini_remove(Lines *f, const char *section, const char *s)
     while ((i = find_in_section(f, section, s)) >= 0) remove_line(f, i);
 }
 
-/* Replaces a [boot] driver (mouse.drv, display.drv) and its description; the first time, the old ones are kept
-   in DEST\<keepName> so that uninstalling puts them back. */
+/* the replaced driver is kept in DEST\<keepName> for INSTALL /U */
 static void set_driver(Lines *f, const char *key, const char *value, const char *desc, const char *keepName)
 {
     static char lines[4][100], olds[2][100];
@@ -478,7 +423,6 @@ static void set_driver(Lines *f, const char *key, const char *value, const char 
     sprintf(saved, DEST "\\%s", keepName);
     ini_set(f, "boot", key, value, line, old);
     ini_set(f, "boot.description", key, desc, dline, oldDesc);
-    /* Installing again must not overwrite the kept driver with our own. */
     if (stricmp(old, value) != 0 && (keep = fopen(saved, "w")) != NULL) {
         fprintf(keep, "%s\n%s\n", old, oldDesc);
         fclose(keep);
@@ -506,9 +450,7 @@ static void restore_driver(Lines *f, const char *key, const char *was, const cha
     used = (used + 2) % 4;
 }
 
-/* ---- hardware ---- */
-
-/* QEMU's standard VGA (-vga std): the Bochs VBE ("DISPI") registers that WINVBE drives. Cirrus has none. */
+/* Bochs VBE (DISPI) registers: QEMU's std VGA, not Cirrus */
 static int have_dispi(void)
 {
     unsigned id;
@@ -517,7 +459,6 @@ static int have_dispi(void)
     return id >= 0xB0C0 && id <= 0xB0CF;
 }
 
-/* A Sound Blaster DSP at 220h (QEMU's sb16): after a reset it answers AAh. */
 static int have_sb(void)
 {
     int i;
@@ -529,12 +470,9 @@ static int have_sb(void)
     return 0;
 }
 
-/* ---- the Windows parts of the Tools ---- */
+static int g_display, g_sound;
 
-static int g_display, g_sound;              /* set up WINVBE / the Sound Blaster drivers */
-
-/* Windows 3.1's own Sound Blaster 1.5 and Ad Lib drivers. They aren't ours to hand out, so they come from the
-   user's Windows: already in SYSTEM (Control Panel's Drivers put them there), or from the Windows CD / disks. */
+/* Windows' own drivers (not redistributable): from SYSTEM or the user's Windows CD / disks */
 static const char *const g_sbFiles[] = { "SNDBLST2.DRV", "VSBD.386", "MSADLIB.DRV", "VADLIBD.386" };
 #define SB_FILES (sizeof g_sbFiles / sizeof g_sbFiles[0])
 
@@ -547,8 +485,6 @@ static int expand_file(const char *from, const char *to)
     return exists(to);
 }
 
-/* Finds name (as is, or compressed as NAME.DR_) on drives C: to Z: in \WINDOWS, \WINDOWS\SYSTEM, the root
-   and \DISK1 ... and puts it in to. */
 static int fetch_windows_file(const char *name, const char *to)
 {
     static const char *const dirs[] = { "\\WINDOWS\\", "\\WINDOWS\\SYSTEM\\", "\\", "\\WIN31\\", "\\DISK1\\",
@@ -561,7 +497,6 @@ static int fetch_windows_file(const char *name, const char *to)
     packed[strlen(packed) - 1] = '_';
     for (drive = 'C'; drive <= 'Z'; drive++) {
         struct diskfree_t disk;
-        /* only drives that answer (an empty CD drive fails quietly: see on_hard_error) */
         if (_dos_getdiskfree(drive - 'A' + 1, &disk) != 0) continue;
         for (i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
             sprintf(path, "%c:%s%s", drive, dirs[i], name);
@@ -573,7 +508,6 @@ static int fetch_windows_file(const char *name, const char *to)
     return 0;
 }
 
-/* name (as is, or packed) from the root of the floppy in drive A:. */
 static int fetch_from_a(const char *name, const char *to)
 {
     char path[40];
@@ -583,9 +517,7 @@ static int fetch_from_a(const char *name, const char *to)
     return exists(path) && expand_file(path, to);
 }
 
-/* Windows' SETUP.INF (left in SYSTEM by Setup) says which disk has a file ("4:sndblst2.drv") and what the
-   disk is called ([disks] 4 =. ,"Microsoft Windows 3.1 Disk #4",disk4). Read line by line: it is larger than
-   read_lines takes. */
+/* SETUP.INF: "4:sndblst2.drv" and [disks] 4 =. ,"label" (too large for read_lines) */
 static int windows_disk(const char *name, char *label, int size)
 {
     static char line[300];
@@ -618,10 +550,7 @@ static int windows_disk(const char *name, char *label, int size)
     return disk;
 }
 
-/*
- * Windows installed from floppies: asks for the Windows disk with each sound driver file still missing, the way
- * Windows' own Setup asks for its disks (the user swaps the image in Virarth). Returns how many are still missing.
- */
+/* Returns how many sound driver files are still missing. */
 static int ask_windows_disks(void)
 {
     char to[100], label[80];
@@ -651,7 +580,6 @@ static int ask_windows_disks(void)
             if (fetch_from_a(g_sbFiles[i], to)) break;
             printf("  %s is not on the disk in drive A:.\n", g_sbFiles[i]);
         }
-        /* the other files on the same disk come along without asking again */
         for (j = i + 1; j < SB_FILES; j++) {
             sprintf(to, "%s\\SYSTEM\\%s", g_win, g_sbFiles[j]);
             if (!exists(to)) fetch_from_a(g_sbFiles[j], to);
@@ -677,8 +605,7 @@ static int edit_system_ini(int install)
         if (g_display) {
             set_driver(&f, "display.drv", "winvbe.drv", "WINVBE VESA display driver (Virarth)", "DISPLAY.INI");
             ini_add(&f, "386Enh", "device=winvbe.386");
-            /* 1024x768 with 256 colours, which palette-based games want (Depth=16 works too). Settings the user
-               chose (WINVBECF or by hand) stay. */
+            /* 256 colours for palette-based games; the user's own settings stay */
             if (find_section(&f, "WINVBE") < 0) {
                 f.line[f.count++] = "";
                 f.line[f.count++] = "[WINVBE]";
@@ -687,8 +614,7 @@ static int edit_system_ini(int install)
                 f.line[f.count++] = "Depth=8";
             }
         } else if (exists(DEST "\\DISPLAY.INI")) {
-            /* WINVBE is in from an earlier INSTALL, but the VM no longer has the standard VGA: on the Cirrus card
-               it shows a broken screen, so Windows gets its earlier driver back. */
+            /* WINVBE breaks the screen on Cirrus: back to the earlier driver */
             restore_driver(&f, "display.drv", "vga.drv", "VGA", "DISPLAY.INI");
             ini_remove(&f, "386Enh", "device=winvbe.386");
             remove(DEST "\\DISPLAY.INI");
@@ -699,7 +625,6 @@ static int edit_system_ini(int install)
             FILE *keep;
             ini_set(&f, "drivers", "wave", "sndblst2.drv", line[0], old);
             ini_set(&f, "drivers", "midi", "msadlib.drv", line[1], oldMidi);
-            /* The drivers it replaced (usually none), once, for INSTALL /U. */
             if (stricmp(old, "sndblst2.drv") != 0 && (keep = fopen(DEST "\\SOUND.INI", "w")) != NULL) {
                 fprintf(keep, "%s\n%s\n", old, oldMidi);
                 fclose(keep);
@@ -739,11 +664,8 @@ static int edit_system_ini(int install)
     return write_lines(ini, &f);
 }
 
-/* ---- WIN.INI: the agent ---- */
-
 #define AGENT16 DEST "\\VIRAGT16.EXE"
 
-/* [windows] load= gets (or loses) the Windows 3.1 agent; the programs already there stay. */
 static int edit_win_ini(int install)
 {
     static char ini[100], line[300], old[300], val[300];
@@ -756,7 +678,7 @@ static int edit_win_ini(int install)
     if (find_section(&f, "windows") < 0) return 0;
     ini_set(&f, "windows", "load", "", line, old);          /* line is f's load= line from now on */
     val[0] = 0;
-    for (p = old; *p; ) {                                    /* old's words, but our agent */
+    for (p = old; *p; ) {
         const char *w;
         while (*p == ' ' || *p == '\t') p++;
         for (w = p; *p && *p != ' ' && *p != '\t'; p++) ;
@@ -772,23 +694,19 @@ static int edit_win_ini(int install)
     return write_lines(ini, &f);
 }
 
-/* ---- install / uninstall ---- */
-
 static int copy_in(const char *name, const char *to)
 {
     char from[100];
     sprintf(from, "%s%s", g_from, name);
-    if (stricmp(from, to) == 0) return 1;       /* run from C:\VIRARTH itself */
+    if (stricmp(from, to) == 0) return 1;
     if (copy_file(from, to)) return 1;
     printf("Could not copy %s to %s\n", from, to);
-    /* C:\VIRARTH only has what DOS needs: the Windows parts come from the floppy */
     if (!exists(from)) printf("Put the Virarth Tools floppy in drive A: and run A:\\INSTALL.\n");
     return 0;
 }
 
 static int install(void)
 {
-    /* What DOS needs; the Windows parts (VBMOUSE.DRV, VIRAGT16.EXE, WINVBE...) only go in when Windows is there. */
     static const char *const files[] = { "INSTALL.EXE", "VBMOUSE.EXE", "VBMOUSE.EN", "XCDROM.SYS", "README.TXT",
                                          "VIRSF.EXE", "VIRSF.TXT" };
     char to[100];
@@ -843,7 +761,6 @@ static int install(void)
                 sprintf(to, "%s\\SYSTEM\\%s", g_win, g_sbFiles[i]);
                 if (!fetch_windows_file(g_sbFiles[i], to)) missing++;
             }
-            /* Installed from floppies: ask for the Windows disks that have them, as Windows' own Setup does. */
             if (missing) missing = ask_windows_disks();
             g_sound = !missing;
             if (missing)
@@ -866,8 +783,7 @@ static int install(void)
         else if (!have_sb())
             printf("Windows: no Sound Blaster found (turn the VM's sound on), sound left as it is\n");
     } else {
-        /* With VBMOUSE loaded, vmmouse sends its positions where only VBMOUSE reads them; Windows' own
-           mouse driver gets QEMU's dummy PS/2 packets (always 1 to the right) until the queue is full. */
+        /* with VBMOUSE on, Windows Setup's own mouse driver gets only QEMU's dummy PS/2 packets */
         printf("Windows: not found. To install Windows 3.1 now, first run\n"
                "  " DEST "\\VBMOUSE INTEG OFF\n"
                "(else the mouse in Windows Setup only moves sideways and then stops),\n"
@@ -890,8 +806,7 @@ static int uninstall(void)
     return 0;
 }
 
-/* Looking for the Windows files on every drive must not stop at DOS's "Not ready, Abort, Retry, Fail?" for an
-   empty CD drive: the call just fails. */
+/* no "Abort, Retry, Fail?" for an empty CD drive while searching drives */
 static int __far on_hard_error(unsigned deverr, unsigned errcode, unsigned __far *devhdr)
 {
     (void)deverr; (void)errcode; (void)devhdr;
@@ -909,7 +824,7 @@ int main(int argc, char **argv)
     else g_fromBuf[0] = 0;
     g_from = g_fromBuf;
 
-    printf("Virarth Tools B 1.0 for MS-DOS and Windows 3.1\n\n");
+    printf("Virarth Tools B 2.0 for MS-DOS and Windows 3.1\n\n");
     if (argc > 1 && (stricmp(argv[1], "/U") == 0 || stricmp(argv[1], "-U") == 0)) return uninstall();
     if (argc > 1) { printf("usage: INSTALL [/U]\n"); return 1; }
     return install();

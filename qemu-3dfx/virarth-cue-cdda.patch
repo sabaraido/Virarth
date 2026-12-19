@@ -1,0 +1,1465 @@
+Virarth: CUE/BIN CD images with CD audio. block/cue.c opens a CUE sheet and its BIN files as format "cue"
+(probed by the .cue name): data tracks read as 2048-byte sectors as from an ISO, and the ATAPI CD drive gets the
+real table of contents and the raw 2352-byte frames. The drive gains PLAY AUDIO (10/12/MSF), PAUSE/RESUME, STOP
+PLAY/SCAN, READ SUB-CHANNEL and READ CD MSF; READ CD returns audio frames, and READ (10/12) of an audio track fails
+as on a real drive. The music plays as 44.1 kHz stereo through ide-cd's new audiodev property (-global
+ide-cd.audiodev=snd0), mixed by QEMU with the sound card; without one the position still moves, silently. Play
+state (playing/paused, position, end) is saved with the VM (Virarth's standby). Apply after
+virarth-whpx-fp-win2k.patch (hw/ide/core.c, ide-dev.c).
+
+--- a/block/meson.build
++++ b/block/meson.build
+@@ -52,6 +52,8 @@
+ endif
+ # Virarth's crash-safe disk format (virarth-vrd.patch)
+ block_ss.add(files('vrd.c'))
++# CUE/BIN CD images with CD audio (virarth-cue-cdda.patch)
++block_ss.add(files('cue.c'))
+ if get_option('vhdx').allowed()
+   block_ss.add(files(
+     'vhdx-endian.c',
+--- a/hw/ide/atapi.c
++++ b/hw/ide/atapi.c
+@@ -30,6 +30,9 @@
+ #include "scsi/constants.h"
+ #include "ide-internal.h"
+ #include "trace.h"
++#include "qemu/audio.h"
++#include "qemu/timer.h"
++#include "block/cue.h"
+ 
+ #define ATAPI_SECTOR_BITS (2 + BDRV_SECTOR_BITS)
+ #define ATAPI_SECTOR_SIZE (1 << ATAPI_SECTOR_BITS)
+@@ -107,7 +110,7 @@
+ 
+     block_acct_done(blk_get_stats(s->blk), &s->acct);
+ 
+-    if (s->cd_sector_size == 2352) {
++    if (s->cd_sector_size == 2352 && !cue_present(s->blk)) {
+         /* unpack back-to-front so a sector never clobbers an unmoved one */
+         for (i = nsec - 1; i >= 0; i--) {
+             memmove(s->io_buffer + i * 2352 + 16, s->io_buffer + i * 2048,
+@@ -154,6 +157,18 @@
+     /* a burst is bounded by the byte count limit, so it fits io_buffer */
+     assert(nsec * s->cd_sector_size <= s->io_buffer_total_len);
+ 
++    if (s->cd_sector_size == 2352 && cue_present(s->blk)) {
++        /* Virarth: a cue image has the true raw frames (CD audio); read them in place */
++        int i, ret = 0;
++
++        block_acct_start(blk_get_stats(s->blk), &s->acct, nsec * 2352, BLOCK_ACCT_READ);
++        for (i = 0; i < nsec && ret >= 0; i++) {
++            ret = cue_read_raw(s->blk, s->lba + i, s->io_buffer + i * 2352);
++        }
++        cd_read_sector_cb(s, ret < 0 ? ret : 0);
++        return 0;
++    }
++
+     /*
+      * Read the payload packed at the front of io_buffer; the 2352 raw case is
+      * unpacked into place on completion.
+@@ -338,6 +353,8 @@
+     IDEState *s = opaque;
+     int data_offset, n;
+ 
++again:
++
+     if (ret < 0) {
+         if (ide_handle_rw_error(s, -ret, ide_dma_cmd_to_retry(s->dma_cmd))) {
+             if (s->bus->error_status) {
+@@ -359,7 +376,9 @@
+         if (s->lba != -1) {
+             if (s->cd_sector_size == 2352) {
+                 n = 1;
+-                cd_data_to_raw(s->io_buffer, s->lba);
++                if (!cue_present(s->blk)) {
++                    cd_data_to_raw(s->io_buffer, s->lba);
++                }
+             } else {
+                 n = s->io_buffer_size >> 11;
+             }
+@@ -390,6 +409,11 @@
+         data_offset = 0;
+     }
+     trace_ide_atapi_cmd_read_dma_cb_aio(s, s->lba, n);
++    if (s->cd_sector_size == 2352 && cue_present(s->blk)) {
++        /* Virarth: the true raw frame from a cue image, read in place */
++        ret = cue_read_raw(s->blk, s->lba, s->io_buffer);
++        goto again;
++    }
+     qemu_iovec_init_buf(&s->bus->dma->qiov, s->io_buffer + data_offset,
+                         n * ATAPI_SECTOR_SIZE);
+ 
+@@ -887,10 +911,20 @@
+ 
+             buf[8] = MODE_PAGE_AUDIO_CTL;
+             buf[9] = 24 - 10;
+-            /* Fill with CDROM audio volume */
+-            buf[17] = 0;
+-            buf[19] = 0;
++            /* Fill with CDROM audio volume (Virarth: full, port 0 left, port 1 right) */
++            buf[10] = 0x04; /* immediate */
++            buf[11] = 0;
++            buf[12] = 0;
++            buf[13] = 0;
++            buf[14] = 0;
++            buf[15] = 0;
++            buf[16] = 0x01;
++            buf[17] = 0xff;
++            buf[18] = 0x02;
++            buf[19] = 0xff;
++            buf[20] = 0;
+             buf[21] = 0;
++            buf[22] = 0;
+             buf[23] = 0;
+ 
+             ide_atapi_cmd_reply(s, 24, max_len);
+@@ -951,6 +985,394 @@
+     ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
+ }
+ 
++/* ---- Virarth: CD audio and tracks from a cue image (block/cue.c) ---- */
++
++#define CDDA_PLAYING    0x11
++#define CDDA_PAUSED     0x12
++#define CDDA_DONE       0x13
++#define CDDA_ERROR      0x14
++#define CDDA_NONE       0x15
++
++#define ASC_ILLEGAL_MODE_FOR_THIS_TRACK 0x64
++#define ASC_COMMAND_SEQUENCE_ERROR      0x2c
++
++#define CDDA_FRAME      2352
++#define CDDA_TICK_NS    (NANOSECONDS_PER_SECOND / 75)
++
++/* the track an LBA belongs to (its pregap included) */
++static const CueDiscTrack *cdda_track(const CueDiscInfo *d, int64_t lba)
++{
++    int i;
++
++    for (i = d->ntracks - 1; i > 0; i--) {
++        if (lba >= d->tracks[i].index0) {
++            break;
++        }
++    }
++    return &d->tracks[i];
++}
++
++/* whether [lba, lba + n) touches an audio track */
++static bool cdda_range_has_audio(const CueDiscInfo *d, int64_t lba, int64_t n)
++{
++    int i;
++
++    for (i = 0; i < d->ntracks; i++) {
++        int64_t b = d->tracks[i].index0;
++        int64_t e = i + 1 < d->ntracks ? d->tracks[i + 1].index0 : d->leadout;
++
++        if (d->tracks[i].audio && lba < e && lba + n > b) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void cdda_put_addr(uint8_t *q, int64_t lba, int msf)
++{
++    if (msf) {
++        q[0] = 0;
++        lba_to_msf(q + 1, lba);
++    } else {
++        stl_be_p(q, lba);
++    }
++}
++
++static int cdda_read_toc(const CueDiscInfo *d, uint8_t *buf, int msf, int start_track)
++{
++    const CueDiscTrack *last = &d->tracks[d->ntracks - 1];
++    uint8_t *q = buf + 2;
++    int i, len;
++
++    if (start_track > last->number && start_track != 0xaa) {
++        return -1;
++    }
++    *q++ = d->first;
++    *q++ = last->number;
++    for (i = 0; i < d->ntracks; i++) {
++        if (d->tracks[i].number < start_track) {
++            continue;
++        }
++        *q++ = 0;
++        *q++ = d->tracks[i].audio ? 0x10 : 0x14;
++        *q++ = d->tracks[i].number;
++        *q++ = 0;
++        cdda_put_addr(q, d->tracks[i].start, msf);
++        q += 4;
++    }
++    *q++ = 0;
++    *q++ = last->audio ? 0x10 : 0x14;
++    *q++ = 0xaa;
++    *q++ = 0;
++    cdda_put_addr(q, d->leadout, msf);
++    q += 4;
++    len = q - buf;
++    stw_be_p(buf, len - 2);
++    return len;
++}
++
++static uint8_t *cdda_raw_entry(uint8_t *q, uint8_t ctrl, uint8_t point, int64_t lba, uint8_t pmin, uint8_t psec,
++                               int msf)
++{
++    *q++ = 1;       /* session */
++    *q++ = ctrl;
++    *q++ = 0;       /* TNO */
++    *q++ = point;
++    *q++ = 0;       /* min, sec, frame */
++    *q++ = 0;
++    *q++ = 0;
++    if (lba >= 0) {
++        cdda_put_addr(q, lba, msf);
++    } else {
++        q[0] = 0;
++        q[1] = pmin;
++        q[2] = psec;
++        q[3] = 0;
++    }
++    return q + 4;
++}
++
++static int cdda_read_toc_raw(const CueDiscInfo *d, uint8_t *buf, int msf)
++{
++    const CueDiscTrack *first = &d->tracks[0], *last = &d->tracks[d->ntracks - 1];
++    uint8_t *q = buf + 2;
++    int i, len;
++
++    *q++ = 1;   /* first session */
++    *q++ = 1;   /* last session */
++    q = cdda_raw_entry(q, first->audio ? 0x10 : 0x14, 0xa0, -1, first->number, 0x00, msf);
++    q = cdda_raw_entry(q, last->audio ? 0x10 : 0x14, 0xa1, -1, last->number, 0, msf);
++    q = cdda_raw_entry(q, last->audio ? 0x10 : 0x14, 0xa2, d->leadout, 0, 0, msf);
++    for (i = 0; i < d->ntracks; i++) {
++        q = cdda_raw_entry(q, d->tracks[i].audio ? 0x10 : 0x14, d->tracks[i].number, d->tracks[i].start, 0, 0,
++                           msf);
++    }
++    len = q - buf;
++    stw_be_p(buf, len - 2);
++    return len;
++}
++
++static void cdda_set_active(IDEState *s, bool on)
++{
++    if (s->cdda_voice) {
++        audio_be_set_active_out(s->cdda_be, s->cdda_voice, on);
++    } else if (s->cdda_timer) {
++        if (on) {
++            s->cdda_timer_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++            timer_mod(s->cdda_timer, s->cdda_timer_ns + 3 * CDDA_TICK_NS);
++        } else {
++            timer_del(s->cdda_timer);
++        }
++    }
++}
++
++/* loads the frame at cdda_lba; false (and play stops) at the end or on an error */
++static bool cdda_load(IDEState *s)
++{
++    if (s->cdda_lba >= s->cdda_end) {
++        s->cdda_status = CDDA_DONE;
++    } else if (cue_read_raw(s->blk, s->cdda_lba, s->cdda_frame) < 0) {
++        s->cdda_status = CDDA_ERROR;
++    } else {
++        s->cdda_pos = 0;
++        return true;
++    }
++    s->cdda_pos = CDDA_FRAME;
++    cdda_set_active(s, false);
++    return false;
++}
++
++static void cdda_audio_cb(void *opaque, int avail)
++{
++    IDEState *s = opaque;
++
++    while (avail > 0 && s->cdda_status == CDDA_PLAYING) {
++        size_t n;
++
++        if (s->cdda_pos >= CDDA_FRAME && !cdda_load(s)) {
++            break;
++        }
++        n = audio_be_write(s->cdda_be, s->cdda_voice, s->cdda_frame + s->cdda_pos,
++                           MIN(avail, CDDA_FRAME - s->cdda_pos));
++        if (!n) {
++            break;
++        }
++        s->cdda_pos += n;
++        avail -= n;
++        if (s->cdda_pos >= CDDA_FRAME) {
++            s->cdda_lba++;  /* the position READ SUB-CHANNEL reports follows what was heard */
++        }
++    }
++}
++
++/* no audiodev: the position moves with the clock and nothing is heard */
++static void cdda_timer_cb(void *opaque)
++{
++    IDEState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t frames = (now - s->cdda_timer_ns) / CDDA_TICK_NS;
++
++    if (s->cdda_status != CDDA_PLAYING) {
++        return;
++    }
++    s->cdda_timer_ns += frames * CDDA_TICK_NS;
++    s->cdda_lba = MIN((int64_t)s->cdda_lba + frames, s->cdda_end);
++    if (s->cdda_lba >= s->cdda_end) {
++        s->cdda_status = CDDA_DONE;
++        return;
++    }
++    timer_mod(s->cdda_timer, now + 3 * CDDA_TICK_NS);
++}
++
++static void cdda_open(IDEState *s)
++{
++    if (s->cdda_be && !s->cdda_voice) {
++        struct audsettings as = {
++            .freq = 44100,
++            .nchannels = 2,
++            .fmt = AUDIO_FORMAT_S16,
++            .big_endian = false,
++        };
++
++        s->cdda_voice = audio_be_open_out(s->cdda_be, NULL, "cdda", s, cdda_audio_cb, &as);
++    }
++    if (!s->cdda_voice && !s->cdda_timer) {
++        s->cdda_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdda_timer_cb, s);
++    }
++}
++
++void ide_atapi_cdda_stop(IDEState *s)
++{
++    if (s->cdda_status == CDDA_PLAYING || s->cdda_status == CDDA_PAUSED) {
++        s->cdda_status = CDDA_NONE;
++    }
++    s->cdda_pos = CDDA_FRAME;
++    cdda_set_active(s, false);
++}
++
++void ide_atapi_cdda_post_load(IDEState *s)
++{
++    s->cdda_pos = CDDA_FRAME;
++    if (s->cdda_status == CDDA_PLAYING || s->cdda_status == CDDA_PAUSED) {
++        cdda_open(s);
++        cdda_set_active(s, s->cdda_status == CDDA_PLAYING);
++    }
++}
++
++/* plays [start, end); start -1 is where play is or stopped */
++static void cdda_play(IDEState *s, int64_t start, int64_t end)
++{
++    CueDiscInfo d;
++
++    if (!cue_disc_info(s->blk, &d)) {
++        /* an ISO is one data track */
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++    if (start < 0) {
++        start = s->cdda_lba;
++    }
++    if (start >= end) {
++        ide_atapi_cmd_ok(s);
++        return;
++    }
++    if (start >= d.leadout || end > d.leadout) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
++        return;
++    }
++    if (!cdda_track(&d, start)->audio) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++    cdda_set_active(s, false);
++    cdda_open(s);
++    s->cdda_lba = start;
++    s->cdda_end = end;
++    s->cdda_pos = CDDA_FRAME;
++    s->cdda_status = CDDA_PLAYING;
++    cdda_set_active(s, true);
++    ide_atapi_cmd_ok(s);
++}
++
++static void cmd_play_audio(IDEState *s, uint8_t *buf)
++{
++    uint32_t lba = ldl_be_p(buf + 2);
++    int64_t start = lba == 0xffffffff ? -1 : lba;
++    int64_t len = buf[0] == 0x45 ? lduw_be_p(buf + 7) : ldl_be_p(buf + 6);
++
++    if (len == 0) {
++        ide_atapi_cmd_ok(s);
++        return;
++    }
++    cdda_play(s, start, (start < 0 ? s->cdda_lba : start) + len);
++}
++
++static void cmd_play_audio_msf(IDEState *s, uint8_t *buf)
++{
++    int64_t start, end;
++
++    if (buf[3] == 0xff && buf[4] == 0xff && buf[5] == 0xff) {
++        start = -1;
++    } else {
++        start = ((int64_t)buf[3] * 60 + buf[4]) * 75 + buf[5] - 150;
++    }
++    end = ((int64_t)buf[6] * 60 + buf[7]) * 75 + buf[8] - 150;
++    if (start < -1 || end < 0) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++    if (start >= 0 && end < start) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++    cdda_play(s, start, end);
++}
++
++static void cmd_pause_resume(IDEState *s, uint8_t *buf)
++{
++    bool resume = buf[8] & 1;
++
++    if (s->cdda_status != CDDA_PLAYING && s->cdda_status != CDDA_PAUSED) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_COMMAND_SEQUENCE_ERROR);
++        return;
++    }
++    if (resume != (s->cdda_status == CDDA_PLAYING)) {
++        s->cdda_status = resume ? CDDA_PLAYING : CDDA_PAUSED;
++        cdda_set_active(s, resume);
++    }
++    ide_atapi_cmd_ok(s);
++}
++
++static void cmd_stop_play_scan(IDEState *s, uint8_t *buf)
++{
++    ide_atapi_cdda_stop(s);
++    ide_atapi_cmd_ok(s);
++}
++
++static void cmd_read_subchannel(IDEState *s, uint8_t *buf)
++{
++    bool msf = buf[1] & 2, subq = buf[2] & 0x40;
++    int format = buf[3], max_len = lduw_be_p(buf + 7), len;
++    uint8_t status = s->cdda_status ? s->cdda_status : CDDA_NONE;
++    int64_t lba = s->cdda_lba;
++    CueDiscInfo d;
++    const CueDiscTrack *t = NULL;
++    int track = 1, ctrl = 0x14;
++    int64_t start = 0;
++
++    if (cue_disc_info(s->blk, &d)) {
++        t = cdda_track(&d, lba);
++        track = t->number;
++        ctrl = t->audio ? 0x10 : 0x14;
++        start = t->start;
++    }
++
++    memset(buf, 0, 24);
++    buf[1] = status;
++    /* a finished or failed play is reported once */
++    if (status == CDDA_DONE || status == CDDA_ERROR) {
++        s->cdda_status = CDDA_NONE;
++    }
++    if (!subq) {
++        ide_atapi_cmd_reply(s, 4, max_len);
++        return;
++    }
++    switch (format) {
++    case 1: /* current position */
++        buf[4] = 1;
++        buf[5] = ctrl;
++        buf[6] = track;
++        buf[7] = lba < start ? 0 : 1;
++        cdda_put_addr(buf + 8, lba, msf);
++        if (msf) {
++            int64_t rel = lba < start ? start - lba : lba - start;
++
++            buf[13] = (rel / 75) / 60;
++            buf[14] = (rel / 75) % 60;
++            buf[15] = rel % 75;
++        } else {
++            stl_be_p(buf + 12, lba - start);
++        }
++        len = 16;
++        break;
++    case 2: /* media catalog number: none */
++        buf[4] = 2;
++        len = 24;
++        break;
++    case 3: /* ISRC: none */
++        buf[4] = 3;
++        buf[5] = ctrl;
++        buf[6] = track;
++        len = 24;
++        break;
++    default:
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++    stw_be_p(buf + 2, len - 4);
++    ide_atapi_cmd_reply(s, len, max_len);
++}
++
+ static void cmd_test_unit_ready(IDEState *s, uint8_t *buf)
+ {
+     /* Not Ready Conditions are already handled in ide_atapi_cmd(), so if we
+@@ -988,29 +1410,64 @@
+         return;
+     }
+ 
++    {
++        /* Virarth: audio frames have no 2048-byte data, as on a real drive */
++        CueDiscInfo d;
++
++        if (cue_disc_info(s->blk, &d) && cdda_range_has_audio(&d, lba, nb_sectors)) {
++            ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++            return;
++        }
++    }
++
+     ide_atapi_cmd_read(s, lba, nb_sectors, 2048);
+ }
+ 
+-static void cmd_read_cd(IDEState *s, uint8_t* buf)
++static void read_cd_common(IDEState *s, uint8_t *buf, unsigned int lba, unsigned int nb_sectors)
+ {
+-    unsigned int nb_sectors, lba, transfer_request;
++    unsigned int transfer_request;
++    int expected = (buf[1] >> 2) & 7;   /* 1: CD-DA */
++    CueDiscInfo d;
+ 
+     /* Total logical sectors of ATAPI_SECTOR_SIZE(=2048) bytes */
+     uint64_t total_sectors = s->nb_sectors >> 2;
+ 
+-    nb_sectors = (buf[6] << 16) | (buf[7] << 8) | buf[8];
+     if (nb_sectors == 0) {
+         ide_atapi_cmd_ok(s);
+         return;
+     }
+ 
+-    lba = ldl_be_p(buf + 2);
+     if (lba >= total_sectors || lba + nb_sectors - 1 >= total_sectors) {
+         ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
+         return;
+     }
+ 
+     transfer_request = buf[9] & 0xf8;
++
++    /* Virarth: CD audio from a cue image is read as whole 2352-byte frames */
++    if (cue_disc_info(s->blk, &d)) {
++        bool audio = cdda_track(&d, lba)->audio;
++
++        if (audio ? (expected != 0 && expected != 1) : expected == 1) {
++            ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++            return;
++        }
++        if (audio) {
++            if (transfer_request == 0x00) {
++                ide_atapi_cmd_ok(s);
++                return;
++            }
++            if (!validate_bcl(s)) {
++                return;
++            }
++            ide_atapi_cmd_read(s, lba, nb_sectors, 2352);
++            return;
++        }
++    } else if (expected == 1) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++
+     if (transfer_request == 0x00) {
+         /* nothing */
+         ide_atapi_cmd_ok(s);
+@@ -1038,6 +1495,24 @@
+     }
+ }
+ 
++static void cmd_read_cd(IDEState *s, uint8_t* buf)
++{
++    read_cd_common(s, buf, ldl_be_p(buf + 2), (buf[6] << 16) | (buf[7] << 8) | buf[8]);
++}
++
++/* Virarth: READ CD MSF, from start up to (not including) end */
++static void cmd_read_cd_msf(IDEState *s, uint8_t* buf)
++{
++    int start = (buf[3] * 60 + buf[4]) * 75 + buf[5] - 150;
++    int end = (buf[6] * 60 + buf[7]) * 75 + buf[8] - 150;
++
++    if (start < 0 || end < start) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++    read_cd_common(s, buf, start, end - start);
++}
++
+ static void cmd_seek(IDEState *s, uint8_t* buf)
+ {
+     unsigned int lba;
+@@ -1049,6 +1524,9 @@
+         return;
+     }
+ 
++    /* Virarth: a seek ends audio play and moves the position */
++    ide_atapi_cdda_stop(s);
++    s->cdda_lba = lba;
+     ide_atapi_cmd_ok(s);
+ }
+ 
+@@ -1065,6 +1543,10 @@
+         return;
+     }
+ 
++    if (!start) {
++        ide_atapi_cdda_stop(s);
++    }
++
+     if (loej) {
+         if (!start && !s->tray_open && s->tray_locked) {
+             sense = blk_is_inserted(s->blk)
+@@ -1107,6 +1589,41 @@
+     msf = (buf[1] >> 1) & 1;
+     start_track = buf[6];
+ 
++    {
++        /* Virarth: the real tracks of a cue image */
++        CueDiscInfo d;
++
++        if (cue_disc_info(s->blk, &d)) {
++            switch (format) {
++            case 0:
++                len = cdda_read_toc(&d, buf, msf, start_track);
++                break;
++            case 1:
++                memset(buf, 0, 12);
++                buf[1] = 0x0a;
++                buf[2] = 0x01;
++                buf[3] = 0x01;
++                buf[5] = d.tracks[0].audio ? 0x10 : 0x14;
++                buf[6] = d.tracks[0].number;
++                cdda_put_addr(buf + 8, d.tracks[0].start, msf);
++                len = 12;
++                break;
++            case 2:
++                len = cdda_read_toc_raw(&d, buf, msf);
++                break;
++            default:
++                len = -1;
++                break;
++            }
++            if (len < 0) {
++                ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++            } else {
++                ide_atapi_cmd_reply(s, len, max_len);
++            }
++            return;
++        }
++    }
++
+     switch(format) {
+     case 0:
+         len = cdrom_read_toc(total_sectors, buf, msf, start_track);
+@@ -1164,6 +1681,15 @@
+     buf[4] = 1;   /* # of sessions */
+     buf[5] = 1;   /* first track of last session */
+     buf[6] = 1;   /* last track of last session */
++    {
++        CueDiscInfo d;
++
++        if (cue_disc_info(s->blk, &d)) {
++            buf[3] = d.first;
++            buf[5] = d.first;
++            buf[6] = d.tracks[d.ntracks - 1].number;
++        }
++    }
+     buf[7] = 0x20; /* unrestricted use */
+     buf[8] = 0x00; /* CD-ROM or DVD-ROM */
+     /* 9-10-11: most significant byte corresponding bytes 4-5-6 */
+@@ -1277,13 +1803,20 @@
+     [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },
+     [ 0x28 ] = { cmd_read, /* (10) */               CHECK_READY },
+     [ 0x2b ] = { cmd_seek,                          CHECK_READY | NONDATA },
++    [ 0x42 ] = { cmd_read_subchannel,               CHECK_READY },          /* Virarth */
+     [ 0x43 ] = { cmd_read_toc_pma_atip,             CHECK_READY },
++    [ 0x45 ] = { cmd_play_audio, /* (10) */         CHECK_READY | NONDATA }, /* Virarth */
++    [ 0x47 ] = { cmd_play_audio_msf,                CHECK_READY | NONDATA }, /* Virarth */
+     [ 0x46 ] = { cmd_get_configuration,             ALLOW_UA },
+     [ 0x4a ] = { cmd_get_event_status_notification, ALLOW_UA },
++    [ 0x4b ] = { cmd_pause_resume,                  CHECK_READY | NONDATA }, /* Virarth */
++    [ 0x4e ] = { cmd_stop_play_scan,                CHECK_READY | NONDATA }, /* Virarth */
+     [ 0x51 ] = { cmd_read_disc_information,         CHECK_READY },
+     [ 0x5a ] = { cmd_mode_sense, /* (10) */         0 },
++    [ 0xa5 ] = { cmd_play_audio, /* (12) */         CHECK_READY | NONDATA }, /* Virarth */
+     [ 0xa8 ] = { cmd_read, /* (12) */               CHECK_READY },
+     [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
++    [ 0xb9 ] = { cmd_read_cd_msf,                   CHECK_READY | CONDDATA }, /* Virarth */
+     [ 0xbb ] = { cmd_set_speed,                     NONDATA },
+     [ 0xbd ] = { cmd_mechanism_status,              0 },
+     [ 0xbe ] = { cmd_read_cd,                       CHECK_READY | CONDDATA },
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -1209,6 +1209,7 @@
+     uint64_t nb_sectors;
+ 
+     s->tray_open = !load;
++    ide_atapi_cdda_stop(s);
+     blk_get_geometry(s->blk, &nb_sectors);
+     s->nb_sectors = nb_sectors;
+ 
+@@ -1363,6 +1364,10 @@
+ {
+     trace_ide_reset(s);
+ 
++    if (s->drive_kind == IDE_CD) {
++        ide_atapi_cdda_stop(s);
++    }
++
+     if (s->pio_aiocb) {
+         blk_aio_cancel(s->pio_aiocb);
+         s->pio_aiocb = NULL;
+@@ -2987,6 +2992,34 @@
+     }
+ };
+ 
++/* Virarth: CD audio playing or paused */
++static bool ide_cdda_needed(void *opaque)
++{
++    IDEState *s = opaque;
++
++    return s->cdda_status == 0x11 || s->cdda_status == 0x12;
++}
++
++static int ide_cdda_post_load(void *opaque, int version_id)
++{
++    ide_atapi_cdda_post_load(opaque);
++    return 0;
++}
++
++static const VMStateDescription vmstate_ide_cdda = {
++    .name = "ide_drive/virarth_cdda",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = ide_cdda_needed,
++    .post_load = ide_cdda_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(cdda_status, IDEState),
++        VMSTATE_INT32(cdda_lba, IDEState),
++        VMSTATE_INT32(cdda_end, IDEState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ const VMStateDescription vmstate_ide_drive = {
+     .name = "ide_drive",
+     .version_id = 3,
+@@ -3019,6 +3052,7 @@
+         &vmstate_ide_drive_pio_state,
+         &vmstate_ide_tray_state,
+         &vmstate_ide_atapi_gesn_state,
++        &vmstate_ide_cdda,
+         NULL
+     }
+ };
+--- a/hw/ide/ide-dev.c
++++ b/hw/ide/ide-dev.c
+@@ -28,6 +28,8 @@
+ #include "system/system.h"
+ #include "qapi/visitor.h"
+ #include "ide-internal.h"
++#include "qemu/audio.h"
++#include "hw/core/qdev-properties-system.h"
+ 
+ static const Property ide_props[] = {
+     DEFINE_PROP_UINT32("unit", IDEDevice, unit, -1),
+@@ -187,7 +189,11 @@
+ 
+ static void ide_cd_realize(IDEDevice *dev, Error **errp)
+ {
++    IDEBus *bus = DO_UPCAST(IDEBus, qbus, dev->qdev.parent_bus);
++
+     ide_dev_initfn(dev, IDE_CD, errp);
++    /* Virarth: CD audio goes to the audiodev given; with none it plays silently */
++    bus->ifs[dev->unit].cdda_be = dev->audio_be;
+ }
+ 
+ static const Property ide_hd_properties[] = {
+@@ -218,6 +224,7 @@
+ 
+ static const Property ide_cd_properties[] = {
+     DEFINE_IDE_DEV_PROPERTIES(),
++    DEFINE_AUDIO_PROPERTIES(IDEDrive, dev.audio_be),
+ };
+ 
+ static void ide_cd_class_init(ObjectClass *klass, const void *data)
+--- a/hw/ide/ide-internal.h
++++ b/hw/ide/ide-internal.h
+@@ -406,6 +406,9 @@
+ void ide_atapi_cmd_error(IDEState *s, int sense_key, int asc);
+ void ide_atapi_dma_restart(IDEState *s);
+ void ide_atapi_io_error(IDEState *s, int ret);
++/* Virarth: CD audio */
++void ide_atapi_cdda_stop(IDEState *s);
++void ide_atapi_cdda_post_load(IDEState *s);
+ 
+ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val);
+ uint32_t ide_ioport_read(void *opaque, uint32_t addr1);
+--- a/include/hw/ide/ide-dev.h
++++ b/include/hw/ide/ide-dev.h
+@@ -140,6 +140,16 @@
+     uint8_t *smart_selftest_data;
+     /* AHCI */
+     int ncq_queues;
++    /* Virarth: CD audio from a cue image (atapi.c) */
++    struct AudioBackend *cdda_be;
++    struct SWVoiceOut *cdda_voice;
++    QEMUTimer *cdda_timer;      /* plays silently when the drive has no audiodev */
++    int64_t cdda_timer_ns;
++    uint8_t cdda_status;        /* the audio status of READ SUB-CHANNEL */
++    int32_t cdda_lba;           /* the frame playing (or where play stopped) */
++    int32_t cdda_end;           /* the frame after the last to play */
++    int32_t cdda_pos;           /* bytes of cdda_frame already played; 2352 = none loaded */
++    uint8_t cdda_frame[2352];
+ };
+ 
+ struct IDEDeviceClass {
+@@ -165,6 +175,7 @@
+      */
+     uint16_t rotation_rate;
+     bool win2k_install_hack;
++    struct AudioBackend *audio_be;  /* Virarth: ide-cd's audiodev, for CD audio */
+ };
+ 
+ typedef struct IDEDrive {
+--- /dev/null
++++ b/block/cue.c
+@@ -0,0 +1,587 @@
++/*
++ * Virarth: CUE sheet + BIN images as a CD (format "cue").
++ *
++ * The node shows the disc as 2048-byte sectors, one per CD frame (LBA), so the IDE CD reads data tracks as from
++ * an ISO. Audio frames read as zeros there; the ATAPI device gets the true 2352-byte frames and the table of
++ * contents through cue_disc_info() / cue_read_raw() (include/block/cue.h) for CD audio and READ CD.
++ *
++ * Supported: one BIN for the whole disc or one per track, AUDIO, MODE1/2048, MODE1/2352, MODE2/2336, MODE2/2352,
++ * INDEX 00 / 01, PREGAP (silence that is not in the file), BINARY and MOTOROLA byte order.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/memalign.h"
++#include "qapi/error.h"
++#include "qemu/cutils.h"
++#include "qemu/module.h"
++#include "qemu/bcd.h"
++#include "qemu/option.h"
++#include "block/block_int.h"
++#include "block/cue.h"
++#include "system/block-backend.h"
++
++#define CUE_MAX_SIZE   (64 * 1024)
++#define CUE_MAX_FILES  99
++#define CUE_RAW        2352
++
++typedef struct CueTrack {
++    int number;
++    bool audio;
++    int sector_size;        /* bytes per frame in the file */
++    int data_offset;        /* where the 2048 user bytes start in a file frame */
++    int raw_mode;           /* 1 or 2 for data tracks: the mode byte of a made-up raw header */
++    int file;               /* index into BDRVCueState.files */
++    bool swap;              /* MOTOROLA: 16-bit samples are big-endian in the file */
++    /* from the sheet, in frames relative to the start of the file */
++    int64_t rel0, rel1;
++    bool has_rel0, has_rel1;
++    int64_t pregap;         /* PREGAP: silent frames not in the file */
++    /* computed */
++    int64_t index0;         /* absolute LBA where the track begins (its pregap, if any) */
++    int64_t start;          /* absolute LBA of INDEX 01 */
++    int64_t file_lba;       /* absolute LBA of the first frame taken from the file */
++    int64_t file_off;       /* byte offset of that frame in the file */
++    int64_t end;            /* absolute LBA after the track's last file frame */
++} CueTrack;
++
++typedef struct BDRVCueState {
++    CueTrack tracks[CUE_MAX_TRACKS];
++    int ntracks;
++    BdrvChild *files[CUE_MAX_FILES];
++    bool swap[CUE_MAX_FILES];       /* MOTOROLA */
++    int nfiles;
++    int64_t leadout;
++} BDRVCueState;
++
++static BlockDriver bdrv_cue;
++
++static int cue_probe(const uint8_t *buf, int buf_size, const char *filename)
++{
++    size_t len = filename ? strlen(filename) : 0;
++
++    if (len < 4 || g_ascii_strcasecmp(filename + len - 4, ".cue")) {
++        return 0;
++    }
++    if (g_strstr_len((const char *)buf, buf_size, "FILE") &&
++        g_strstr_len((const char *)buf, buf_size, "TRACK")) {
++        return 100;
++    }
++    return 0;
++}
++
++/* "mm:ss:ff" to frames */
++static int64_t cue_msf(const char *p)
++{
++    unsigned m, s, f;
++
++    if (sscanf(p, "%u:%u:%u", &m, &s, &f) != 3 || s >= 60 || f >= 75) {
++        return -1;
++    }
++    return ((int64_t)m * 60 + s) * 75 + f;
++}
++
++/* The next word of a line; a "quoted string" may have spaces. Moves *p past it. */
++static char *cue_word(char **p)
++{
++    char *s = *p, *w;
++
++    while (*s == ' ' || *s == '\t') {
++        s++;
++    }
++    if (!*s) {
++        *p = s;
++        return NULL;
++    }
++    if (*s == '"') {
++        w = ++s;
++        while (*s && *s != '"') {
++            s++;
++        }
++    } else {
++        w = s;
++        while (*s && *s != ' ' && *s != '\t') {
++            s++;
++        }
++    }
++    if (*s) {
++        *s++ = 0;
++    }
++    *p = s;
++    return w;
++}
++
++static int GRAPH_UNLOCKED cue_open_file(BlockDriverState *bs, QDict *options, const char *dir, const char *name,
++                                         const char *fallback, Error **errp)
++{
++    BDRVCueState *s = bs->opaque;
++    g_autofree char *path = NULL;
++    char prefix[32];
++    BdrvChild *child;
++
++    if (s->nfiles == CUE_MAX_FILES) {
++        error_setg(errp, "cue: too many FILE lines");
++        return -EINVAL;
++    }
++    path = path_is_absolute(name) ? g_strdup(name) : g_strconcat(dir, name, NULL);
++    /* A sheet written in another code page (Shift-JIS) names a file we can't find: try the sheet's own name. */
++    if (fallback && access(path, F_OK) != 0 && access(fallback, F_OK) == 0) {
++        g_free(path);
++        path = g_strdup(fallback);
++    }
++    snprintf(prefix, sizeof(prefix), "bins.%d", s->nfiles);
++    child = bdrv_open_child(path, options, prefix, bs, &child_of_bds, BDRV_CHILD_DATA, false, errp);
++    if (!child) {
++        return -EINVAL;
++    }
++    s->files[s->nfiles++] = child;
++    return 0;
++}
++
++/* Lays the tracks of one FILE out on the disc, from LBA *base; *base becomes the LBA after the file. */
++static int GRAPH_RDLOCK cue_layout_file(BDRVCueState *s, int first, int last, int64_t *base, Error **errp)
++{
++    int64_t shift = 0, size;
++    int i;
++
++    if (first > last) {
++        return 0;
++    }
++    size = bdrv_getlength(s->files[s->tracks[first].file]->bs);
++    if (size < 0) {
++        error_setg_errno(errp, -size, "cue: can't get the size of a BIN");
++        return size;
++    }
++    for (i = first; i <= last; i++) {
++        CueTrack *t = &s->tracks[i];
++        int64_t rel = t->has_rel0 ? t->rel0 : t->rel1;
++
++        if (!t->has_rel1 || (t->has_rel0 && t->rel0 > t->rel1)) {
++            error_setg(errp, "cue: track %d has no usable INDEX 01", t->number);
++            return -EINVAL;
++        }
++        shift += t->pregap;
++        t->file_lba = *base + shift + rel;
++        t->index0 = t->file_lba - t->pregap;
++        t->start = *base + shift + t->rel1;
++        if (i == first) {
++            t->file_off = rel * t->sector_size;
++        } else {
++            CueTrack *p = &s->tracks[i - 1];
++            int64_t prel = p->has_rel0 ? p->rel0 : p->rel1;
++
++            if (rel < prel) {
++                error_setg(errp, "cue: track %d starts before track %d", t->number, p->number);
++                return -EINVAL;
++            }
++            t->file_off = p->file_off + (rel - prel) * p->sector_size;
++            p->end = p->file_lba + (rel - prel);
++        }
++    }
++    {
++        CueTrack *t = &s->tracks[last];
++
++        if (size < t->file_off) {
++            error_setg(errp, "cue: a BIN is shorter than its sheet says");
++            return -EINVAL;
++        }
++        t->end = t->file_lba + (size - t->file_off) / t->sector_size;
++        *base = t->end;
++    }
++    return 0;
++}
++
++static int cue_parse(BlockDriverState *bs, QDict *options, char *text, const char *dir, const char *fallback,
++                     Error **errp)
++{
++    BDRVCueState *s = bs->opaque;
++    int file_first = 0, ret;
++    int64_t base = 0;
++    char *line, *next;
++
++    for (line = text; line; line = next) {
++        char *w, *p;
++
++        next = strpbrk(line, "\r\n");
++        if (next) {
++            *next++ = 0;
++        }
++        p = line;
++        w = cue_word(&p);
++        if (!w) {
++            continue;
++        }
++        if (!g_ascii_strcasecmp(w, "FILE")) {
++            char *name = cue_word(&p), *type = cue_word(&p);
++
++            if (!name) {
++                error_setg(errp, "cue: FILE without a name");
++                return -EINVAL;
++            }
++            if (type && g_ascii_strcasecmp(type, "BINARY") && g_ascii_strcasecmp(type, "MOTOROLA")) {
++                error_setg(errp, "cue: FILE type %s isn't supported (only BINARY and MOTOROLA)", type);
++                return -ENOTSUP;
++            }
++            ret = cue_open_file(bs, options, dir, name, fallback, errp);
++            if (ret < 0) {
++                return ret;
++            }
++            s->swap[s->nfiles - 1] = type && !g_ascii_strcasecmp(type, "MOTOROLA");
++            if (s->ntracks > file_first) {
++                bdrv_graph_rdlock_main_loop();
++                ret = cue_layout_file(s, file_first, s->ntracks - 1, &base, errp);
++                bdrv_graph_rdunlock_main_loop();
++                if (ret < 0) {
++                    return ret;
++                }
++            }
++            file_first = s->ntracks;
++        } else if (!g_ascii_strcasecmp(w, "TRACK")) {
++            char *num = cue_word(&p), *mode = cue_word(&p);
++            CueTrack *t;
++
++            if (!s->nfiles) {
++                error_setg(errp, "cue: TRACK before FILE");
++                return -EINVAL;
++            }
++            if (s->ntracks == CUE_MAX_TRACKS || !num || !mode) {
++                error_setg(errp, "cue: bad TRACK line");
++                return -EINVAL;
++            }
++            t = &s->tracks[s->ntracks];
++            memset(t, 0, sizeof(*t));
++            t->number = atoi(num);
++            t->file = s->nfiles - 1;
++            t->swap = s->swap[t->file];
++            if (t->number < 1 || t->number > 99 ||
++                (s->ntracks && t->number != s->tracks[s->ntracks - 1].number + 1)) {
++                error_setg(errp, "cue: track numbers must count up from 1 to 99");
++                return -EINVAL;
++            }
++            if (!g_ascii_strcasecmp(mode, "AUDIO")) {
++                t->audio = true;
++                t->sector_size = CUE_RAW;
++            } else if (!g_ascii_strcasecmp(mode, "MODE1/2048")) {
++                t->sector_size = 2048;
++                t->raw_mode = 1;
++            } else if (!g_ascii_strcasecmp(mode, "MODE1/2352")) {
++                t->sector_size = CUE_RAW;
++                t->data_offset = 16;
++                t->raw_mode = 1;
++            } else if (!g_ascii_strcasecmp(mode, "MODE2/2336")) {
++                t->sector_size = 2336;
++                t->data_offset = 8;
++                t->raw_mode = 2;
++            } else if (!g_ascii_strcasecmp(mode, "MODE2/2352")) {
++                t->sector_size = CUE_RAW;
++                t->data_offset = 24;
++                t->raw_mode = 2;
++            } else {
++                error_setg(errp, "cue: track mode %s isn't supported", mode);
++                return -ENOTSUP;
++            }
++            s->ntracks++;
++        } else if (!g_ascii_strcasecmp(w, "INDEX")) {
++            char *num = cue_word(&p), *msf = cue_word(&p);
++            CueTrack *t = s->ntracks ? &s->tracks[s->ntracks - 1] : NULL;
++            int64_t f = msf ? cue_msf(msf) : -1;
++
++            if (!t || !num || f < 0 || s->ntracks <= file_first) {
++                error_setg(errp, "cue: bad INDEX line");
++                return -EINVAL;
++            }
++            if (atoi(num) == 0) {
++                t->rel0 = f;
++                t->has_rel0 = true;
++            } else if (atoi(num) == 1) {
++                t->rel1 = f;
++                t->has_rel1 = true;
++            }
++        } else if (!g_ascii_strcasecmp(w, "PREGAP")) {
++            char *msf = cue_word(&p);
++            int64_t f = msf ? cue_msf(msf) : -1;
++
++            if (!s->ntracks || f < 0) {
++                error_setg(errp, "cue: bad PREGAP line");
++                return -EINVAL;
++            }
++            s->tracks[s->ntracks - 1].pregap = f;
++        }
++        /* REM, CATALOG, TITLE, PERFORMER, SONGWRITER, ISRC, FLAGS, POSTGAP, CDTEXTFILE: not needed */
++    }
++    if (!s->ntracks) {
++        error_setg(errp, "cue: no tracks");
++        return -EINVAL;
++    }
++    bdrv_graph_rdlock_main_loop();
++    ret = cue_layout_file(s, file_first, s->ntracks - 1, &base, errp);
++    bdrv_graph_rdunlock_main_loop();
++    if (ret < 0) {
++        return ret;
++    }
++    s->leadout = base;
++    if (s->leadout <= 0 || s->leadout > 100 * 60 * 75) {
++        error_setg(errp, "cue: the disc is empty or longer than 100 minutes");
++        return -EINVAL;
++    }
++    return 0;
++}
++
++static int cue_open(BlockDriverState *bs, QDict *options, int flags, Error **errp)
++{
++    BDRVCueState *s = bs->opaque;
++    g_autofree char *text = NULL, *dir = NULL, *fallback = NULL;
++    int64_t size;
++    int ret, i;
++
++    if (flags & BDRV_O_RDWR) {
++        error_setg(errp, "cue images are read-only (use it as a CD: media=cdrom)");
++        return -EACCES;
++    }
++    ret = bdrv_open_file_child(NULL, options, "file", bs, errp);
++    if (ret < 0) {
++        return ret;
++    }
++
++    bdrv_graph_rdlock_main_loop();
++    /* The sheet is only read here: the BINs hold the disc. */
++    bs->file->role &= ~BDRV_CHILD_DATA;
++    bdrv_child_refresh_perms(bs, bs->file, &error_abort);
++    size = bdrv_getlength(bs->file->bs);
++    if (size < 0 || size > CUE_MAX_SIZE) {
++        bdrv_graph_rdunlock_main_loop();
++        error_setg(errp, "cue: the sheet is missing or too big");
++        return -EINVAL;
++    }
++    text = g_malloc0(size + 1);
++    ret = bdrv_pread(bs->file, 0, size, text, 0);
++    if (ret >= 0) {
++        bdrv_refresh_filename(bs->file->bs);
++        dir = bdrv_dirname(bs->file->bs, errp);
++        if (!dir) {
++            ret = -EINVAL;
++        } else if (strlen(bs->file->bs->filename) > 4) {
++            fallback = g_strdup(bs->file->bs->filename);
++            strcpy(fallback + strlen(fallback) - 4, ".bin");
++        }
++    } else {
++        error_setg_errno(errp, -ret, "cue: can't read the sheet");
++    }
++    bdrv_graph_rdunlock_main_loop();
++    if (ret < 0) {
++        return ret;
++    }
++
++    /* the fallback name is only for a sheet with one FILE */
++    {
++        char *a = strstr(text, "FILE"), *b = a ? strstr(a + 4, "FILE") : NULL;
++
++        if (b) {
++            g_free(fallback);
++            fallback = NULL;
++        }
++    }
++
++    ret = cue_parse(bs, options, text, dir, fallback, errp);
++    if (ret < 0) {
++        bdrv_graph_wrlock_drained();
++        for (i = 0; i < s->nfiles; i++) {
++            bdrv_unref_child(bs, s->files[i]);
++        }
++        bdrv_graph_wrunlock();
++        s->nfiles = 0;
++        return ret;
++    }
++    return 0;
++}
++
++static void cue_refresh_limits(BlockDriverState *bs, Error **errp)
++{
++    bs->bl.request_alignment = 2048;
++}
++
++static int64_t coroutine_fn cue_co_getlength(BlockDriverState *bs)
++{
++    BDRVCueState *s = bs->opaque;
++
++    return s->leadout * 2048;
++}
++
++static const CueTrack *cue_track_at(BDRVCueState *s, int64_t lba)
++{
++    int i;
++
++    for (i = s->ntracks - 1; i >= 0; i--) {
++        if (lba >= s->tracks[i].index0) {
++            return &s->tracks[i];
++        }
++    }
++    return &s->tracks[0];
++}
++
++static int coroutine_fn GRAPH_RDLOCK cue_co_preadv(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                                                   QEMUIOVector *qiov, BdrvRequestFlags flags)
++{
++    BDRVCueState *s = bs->opaque;
++    int64_t lba = offset / 2048, n = bytes / 2048, done = 0;
++    /* from qemu_try_blockalign: freed with qemu_vfree (g_free on it corrupts the heap on Windows) */
++    uint8_t *bounce = NULL;
++    int ret = 0;
++
++    assert(offset % 2048 == 0 && bytes % 2048 == 0);
++    while (done < n) {
++        const CueTrack *t = cue_track_at(s, lba + done);
++        int64_t l = lba + done, run;
++
++        if (t->audio || l < t->file_lba || l >= t->end) {
++            /* audio, a pregap or past the file: no user data */
++            run = 1;
++            qemu_iovec_memset(qiov, done * 2048, 0, 2048);
++        } else {
++            int64_t off = t->file_off + (l - t->file_lba) * t->sector_size;
++            int64_t i;
++
++            run = MIN(n - done, t->end - l);
++            run = MIN(run, 64);
++            if (t->sector_size == 2048) {
++                ret = bdrv_co_preadv_part(s->files[t->file], off, run * 2048, qiov, done * 2048, 0);
++                if (ret < 0) {
++                    break;
++                }
++            } else {
++                if (!bounce) {
++                    bounce = qemu_try_blockalign(bs, 64 * CUE_RAW);
++                    if (!bounce) {
++                        return -ENOMEM;
++                    }
++                }
++                ret = bdrv_co_pread(s->files[t->file], off, run * t->sector_size, bounce, 0);
++                if (ret < 0) {
++                    break;
++                }
++                for (i = 0; i < run; i++) {
++                    qemu_iovec_from_buf(qiov, (done + i) * 2048, bounce + i * t->sector_size + t->data_offset,
++                                        2048);
++                }
++            }
++        }
++        done += run;
++    }
++    qemu_vfree(bounce);
++    return ret < 0 ? ret : 0;
++}
++
++static void cue_lba_to_msf(uint8_t *buf, int64_t lba)
++{
++    lba += 150;
++    buf[0] = to_bcd((lba / 75) / 60);
++    buf[1] = to_bcd((lba / 75) % 60);
++    buf[2] = to_bcd(lba % 75);
++}
++
++/* ---- for the ATAPI device (include/block/cue.h) ---- */
++
++static BDRVCueState *cue_state(BlockBackend *blk)
++{
++    BlockDriverState *bs;
++
++    GRAPH_RDLOCK_GUARD_MAINLOOP();
++    bs = blk ? blk_bs(blk) : NULL;
++    if (!bs || bs->drv != &bdrv_cue || !blk_is_inserted(blk)) {
++        return NULL;
++    }
++    return bs->opaque;
++}
++
++bool cue_present(BlockBackend *blk)
++{
++    return cue_state(blk) != NULL;
++}
++
++bool cue_disc_info(BlockBackend *blk, CueDiscInfo *info)
++{
++    BDRVCueState *s = cue_state(blk);
++    int i;
++
++    if (!s) {
++        return false;
++    }
++    info->ntracks = s->ntracks;
++    info->first = s->tracks[0].number;
++    info->leadout = s->leadout;
++    for (i = 0; i < s->ntracks; i++) {
++        info->tracks[i].number = s->tracks[i].number;
++        info->tracks[i].audio = s->tracks[i].audio;
++        info->tracks[i].index0 = s->tracks[i].index0;
++        info->tracks[i].start = s->tracks[i].start;
++    }
++    return true;
++}
++
++int cue_read_raw(BlockBackend *blk, int64_t lba, uint8_t *buf)
++{
++    BDRVCueState *s = cue_state(blk);
++    const CueTrack *t;
++    int ret, i;
++
++    if (!s) {
++        return -ENOMEDIUM;
++    }
++    if (lba < 0 || lba >= s->leadout) {
++        return -EINVAL;
++    }
++    t = cue_track_at(s, lba);
++    memset(buf, 0, CUE_RAW);
++    if (lba >= t->file_lba && lba < t->end) {
++        int64_t off = t->file_off + (lba - t->file_lba) * t->sector_size;
++
++        GRAPH_RDLOCK_GUARD_MAINLOOP();
++        if (t->sector_size == CUE_RAW) {
++            ret = bdrv_pread(s->files[t->file], off, CUE_RAW, buf, 0);
++        } else {
++            /* MODE1/2048 and MODE2/2336 frames are a raw frame without its 16-byte sync and header */
++            ret = bdrv_pread(s->files[t->file], off, t->sector_size, buf + 16, 0);
++        }
++        if (ret < 0) {
++            return ret;
++        }
++    }
++    if (t->audio) {
++        if (t->swap) {
++            for (i = 0; i < CUE_RAW; i += 2) {
++                uint8_t c = buf[i];
++
++                buf[i] = buf[i + 1];
++                buf[i + 1] = c;
++            }
++        }
++    } else if (t->sector_size != CUE_RAW) {
++        /* a made-up sync and header; the EDC/ECC stay zero */
++        buf[0] = 0;
++        memset(buf + 1, 0xff, 10);
++        buf[11] = 0;
++        cue_lba_to_msf(buf + 12, lba);
++        buf[15] = t->raw_mode;
++    }
++    return 0;
++}
++
++static BlockDriver bdrv_cue = {
++    .format_name            = "cue",
++    .instance_size          = sizeof(BDRVCueState),
++    .bdrv_probe             = cue_probe,
++    .bdrv_open              = cue_open,
++    .bdrv_child_perm        = bdrv_default_perms,
++    .bdrv_refresh_limits    = cue_refresh_limits,
++    .bdrv_co_getlength      = cue_co_getlength,
++    .bdrv_co_preadv         = cue_co_preadv,
++    .is_format              = true,
++};
++
++static void bdrv_cue_init(void)
++{
++    bdrv_register(&bdrv_cue);
++}
++
++block_init(bdrv_cue_init);
+--- /dev/null
++++ b/include/block/cue.h
+@@ -0,0 +1,33 @@
++/*
++ * Virarth: CUE/BIN CD images (block/cue.c), as the IDE CD sees them.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ */
++
++#ifndef BLOCK_CUE_H
++#define BLOCK_CUE_H
++
++#define CUE_MAX_TRACKS 99
++
++typedef struct CueDiscTrack {
++    int number;
++    bool audio;
++    int64_t index0;     /* LBA where the track (its pregap) begins */
++    int64_t start;      /* LBA of INDEX 01 */
++} CueDiscTrack;
++
++typedef struct CueDiscInfo {
++    int ntracks;
++    int first;
++    int64_t leadout;
++    CueDiscTrack tracks[CUE_MAX_TRACKS];
++} CueDiscInfo;
++
++/* whether the medium is a cue image */
++bool cue_present(BlockBackend *blk);
++/* false when the medium isn't a cue image */
++bool cue_disc_info(BlockBackend *blk, CueDiscInfo *info);
++/* One 2352-byte frame: audio as 16-bit little-endian stereo samples, data with its sync and header. */
++int cue_read_raw(BlockBackend *blk, int64_t lba, uint8_t *buf);
++
++#endif

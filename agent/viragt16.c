@@ -1,32 +1,11 @@
-/*
- * Virarth guest agent for Windows 3.1 (VIRAGT16.EXE, a 16-bit Windows program).
- *
- * Speaks the same line protocol over COM1 as the Windows 9x agent (virarthagent.c), so the host side
- * (AgentBridge) is shared:
- *
- *   guest -> host   HELLO virarth-agent <ver> <major.minor> <codepage> win16
- *                   CLIP <base64 of CF_TEXT bytes>      guest clipboard changed
- *                   PONG, OPTS clip=<0|1> time=<0|1>, OK <command> / ERR <command>
- *                   BYE                                 Windows is ending (after every program agreed)
- *                   RX                                  took another 2048 characters of a CLIP line: the host
- *                                                       sends the next piece only then (COMM.DRV's input queue
- *                                                       is small and drops what doesn't fit)
- *   host -> guest   HELLO?, PING, TIME <yyyy> <mm> <dd> <hh> <mi> <ss>, CLIP <base64>,
- *                   SHUTDOWN                            leave Windows (the host turns the VM off after BYE)
- *                   OPTS, SET <clip|time> <0|1>
- *
- * Windows 3.1 has no threads: a 100 ms timer reads and writes COM1 (OpenComm/ReadComm/WriteComm).
- * A clipboard is at most 64 KB here, so CLIP lines are decoded and encoded a piece at a time instead of
- * being held whole. Options live in WIN.INI, [Virarth Tools].
- *
- * Built with Open Watcom: wcl -bt=windows -l=windows -ml -zW (see build.ps1).
- */
+/* Virarth guest agent for Windows 3.1 (16-bit): the 9x agent's COM1 line protocol, polled by a 100 ms timer.
+   CLIP lines are coded a piece at a time (64 KB limit); the host sends each piece after "RX". Options in WIN.INI. */
 #include <windows.h>
 #include <dos.h>
 #include <string.h>
 #include <stdlib.h>
 
-/* An integer like the Windows 9x agent's (the host compares it); "win16" in HELLO tells the two apart. */
+/* An integer like the 9x agent's (the host compares it); "win16" in HELLO tells them apart. */
 #define AGENT_VERSION "16"
 #define MAX_CLIP 65000U                     /* CF_TEXT bytes, one segment */
 #define LINE_MAX 256                        /* every line but CLIP */
@@ -74,8 +53,6 @@ static int g_rxOwed;                        /* "RX" lines to send as soon as no 
 static DWORD g_lastLen = 0xffffffffUL;
 static unsigned long g_lastSum;
 
-/* ---- small helpers ---- */
-
 static unsigned long Checksum(const char __huge *p, DWORD n)
 {
     unsigned long s = 5381;
@@ -100,16 +77,13 @@ static int ParseInt(const char **p)
     return v;
 }
 
-/* ---- COM1 ---- */
-
 static BOOL OpenCom(void)
 {
     DCB dcb;
 
     g_com = OpenComm("COM1", IN_QUEUE, OUT_QUEUE);
     if (g_com < 0) return FALSE;
-    /* No EnableCommNotification: with it, Windows 3.1 (Japanese, 386 enhanced mode) went down as soon as
-       a notification came. The 100 ms timer drains the queue; the host paces long lines to fit. */
+    /* No EnableCommNotification: it crashed Windows 3.1 (Japanese, 386 enhanced mode). */
     if (BuildCommDCB("COM1:9600,n,8,1", &dcb) == 0) {
         dcb.BaudRate = CBR_19200;           /* QEMU ignores the rate; just not the slowest */
         dcb.fBinary = 1;
@@ -123,7 +97,6 @@ static BOOL OpenCom(void)
     return TRUE;
 }
 
-/* Writes what fits into COM1's output queue now; the rest waits for the next tick. */
 static void Pump(void)
 {
     COMSTAT st;
@@ -140,8 +113,7 @@ static void Pump(void)
         g_rxOwed--;
         room -= 3;
     }
-    /* A CLIP line under way goes out whole before anything else; lines queued before it start first.
-       The short lines go out whole too (they wait for room), so "RX" never lands inside one. */
+    /* A CLIP line under way goes out whole first; short lines also go out whole, so "RX" never lands inside one. */
     if (g_outLen && !g_clipStarted) {
         if (g_outLen > room) return;
         n = WriteComm(g_com, g_out, g_outLen);
@@ -185,7 +157,6 @@ static void Pump(void)
     }
 }
 
-/* Waits (up to about 2 s) until everything queued has left: before Windows ends. */
 static void Drain(void)
 {
     DWORD until = GetTickCount() + 2000;
@@ -197,8 +168,6 @@ static void Drain(void)
         Yield();
     } while (GetTickCount() < until);
 }
-
-/* ---- clipboard ---- */
 
 static void SendClipboard(void)
 {
@@ -238,7 +207,6 @@ static void InitBase64(void)
     for (i = 0; i < 64; i++) g_b64val[(unsigned char)b64[i]] = (signed char)i;
 }
 
-/* Decodes n characters of a CLIP line into g_clipIn (locked once for the whole piece). */
 static void ClipInChars(const char *s, int n)
 {
     char __huge *p;
@@ -319,8 +287,6 @@ static void ClipInEnd(void)
     g_clipIn = NULL;
 }
 
-/* ---- commands ---- */
-
 static void SendHello(void)
 {
     char buf[80];
@@ -374,8 +340,7 @@ static void HandleLine(const char *line)
         }
         SendHello();
     } else if (!strncmp(line, "SHUTDOWN", 8)) {
-        /* The program that calls ExitWindows gets no WM_QUERYENDSESSION / WM_ENDSESSION itself, and we need
-           WM_ENDSESSION to say BYE: a second copy of us (/EXIT) calls it, and tells us if a program said no. */
+        /* The caller of ExitWindows gets no WM_ENDSESSION, which we need for BYE: a second copy (/EXIT) calls it. */
         char path[160];
         Queue("OK SHUTDOWN");
         Drain();
@@ -389,7 +354,6 @@ static void HandleLine(const char *line)
     }
 }
 
-/* Reads what COM1 has: short lines whole, CLIP lines decoded on the way into a global block. */
 static void ReadCom(void)
 {
     char buf[256];
@@ -447,8 +411,6 @@ static void ReadCom(void)
         }
     }
 }
-
-/* ---- window ---- */
 
 LRESULT CALLBACK __export WndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -535,7 +497,6 @@ int PASCAL WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.hInstance = inst;
     wc.lpszClassName = "VirarthAgent16";
     if (!RegisterClass(&wc)) return 0;
-    /* A window that is never shown: it receives the timer and the clipboard chain. */
     g_wnd = CreateWindow("VirarthAgent16", "Virarth Agent", WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, inst, NULL);
     if (!g_wnd) return 0;
 

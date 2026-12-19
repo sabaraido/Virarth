@@ -1,0 +1,94 @@
+Virarth: QEMU's main loop wakes on time on Windows. Windows 11 may ignore timeBeginPeriod for a process with
+no visible window (Virarth hides QEMU's console; -display none; a minimized window), and g_poll waits in whole
+milliseconds anyway: the PIT's timer came 1-16 ms late and in bunches. Windows 9x runs the PIT at 1 kHz while
+sound or video plays; the 8259 kept one edge of each bunch, so the guest got 64-700 ticks a second instead of
+1000: its clock fell behind and DirectSound's mixer ran too seldom (the sound broke up, the video jumped).
+Now the process opts out of that timer throttling, and short main-loop waits end on a high-resolution timer.
+
+--- a/os-win32.c
++++ b/os-win32.c
+@@ -47,9 +47,35 @@
+     timeEndPeriod(mm_tc.wPeriodMin);
+ }
+ 
++/*
++ * Virarth: since Windows 11, a process with no visible window (Virarth's QEMU runs with its console hidden, with
++ * -display none, or with its window minimized or covered) may have its timeBeginPeriod ignored: the main loop's
++ * timers then fire every ~15.6 ms. The PIT's 1 kHz ticks, which Windows 9x asks for while sound or video plays,
++ * came in bursts the guest took as one (64 a second instead of 1000): its clock fell behind and DirectSound's
++ * mixer ran too seldom, so sound broke up. Opt out of that throttling (no-op on older Windows).
++ */
++#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
++#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
++#endif
++static void virarth_keep_timer_resolution(void)
++{
++    typedef BOOL (WINAPI *SetProcessInformation_t)(HANDLE, int, LPVOID, DWORD);
++    struct {
++        ULONG Version, ControlMask, StateMask;
++    } state = { 1 /* PROCESS_POWER_THROTTLING_CURRENT_VERSION */,
++                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0 };
++    SetProcessInformation_t set = (SetProcessInformation_t)(void *)
++        GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetProcessInformation");
++
++    if (set) {
++        set(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &state, sizeof(state));
++    }
++}
++
+ void os_setup_early_signal_handling(void)
+ {
+     SetConsoleCtrlHandler(qemu_ctrl_handler, TRUE);
++    virarth_keep_timer_resolution();
+     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
+     timeBeginPeriod(mm_tc.wPeriodMin);
+     atexit(os_undo_timer_resolution);
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -342,6 +342,46 @@
+         ts.tv_nsec = timeout % 1000000000LL;
+         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
+     }
++#elif defined(_WIN32)
++    /*
++     * Virarth: g_poll waits in whole milliseconds (rounded up, and Windows adds up to another one), so the main
++     * loop's timers came up to ~2 ms late and in bunches. The PIT's 1 kHz ticks (Windows 9x while sound or video
++     * plays) then often came two in one wakeup, and the 8259 kept one: about half were lost, the guest's clock
++     * fell behind and DirectSound's mixer, woken by those ticks, ran too seldom (the sound broke up). Short
++     * timeouts now end on a high-resolution waitable timer (Windows 10 1803 and later) waited on with the rest.
++     */
++    if (timeout > 0 && timeout < 20 * SCALE_MS && nfds < MAXIMUM_WAIT_OBJECTS) {
++        static __thread HANDLE timer;
++        static __thread bool tried;
++        if (!tried) {
++            tried = true;
++            timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
++                                           TIMER_ALL_ACCESS);
++        }
++        if (timer) {
++            LARGE_INTEGER due = { .QuadPart = -MAX(timeout / 100, 1) };   /* relative, 100 ns units */
++            if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
++                GPollFD *all = g_newa(GPollFD, nfds + 1);
++                guint i;
++                int ret;
++
++                memcpy(all, fds, nfds * sizeof(*fds));
++                all[nfds].fd = (gintptr)timer;
++                all[nfds].events = G_IO_IN;
++                all[nfds].revents = 0;
++                /* the timer ends the wait; the millisecond timeout only in case it doesn't */
++                ret = g_poll(all, nfds + 1, qemu_timeout_ns_to_ms(timeout) + 2);
++                for (i = 0; i < nfds; i++) {
++                    fds[i].revents = all[i].revents;
++                }
++                if (ret > 0 && all[nfds].revents) {
++                    ret--;
++                }
++                return ret;
++            }
++        }
++    }
++    return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+ #else
+     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+ #endif

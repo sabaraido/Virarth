@@ -1,0 +1,72 @@
+Virarth: ips-limit (period CPU speed) sleeps its debt in pieces of at most 0.5 ms on a high-resolution
+waitable timer instead of g_usleep (a millisecond at best on Windows, up to ~15.6 ms): the guest takes no
+interrupts while the vCPU sleeps, and of two PIT edges in one sleep the 8259 keeps one.
+Apply after virarth-ips-limit.patch.
+
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -925,6 +925,53 @@
+  */
+ #define VIRARTH_IPS_BURST_NS 20000000
+ 
++#ifdef _WIN32
++/*
++ * Virarth: the plain limit slept its debt off with g_usleep, which on Windows lasts a millisecond at best and up
++ * to a scheduler tick (~15.6 ms). The guest takes no interrupts while the vCPU sleeps, and of two PIT edges in one
++ * sleep the 8259 keeps one: Windows 9x runs the PIT at 1 kHz while sound or video plays and keeps its clock and
++ * wakes DirectSound's mixer by those ticks. Now the debt is slept in pieces of at most VIRARTH_IPS_NAP_NS on a
++ * high-resolution waitable timer (Windows 10 1803 and later), with a slice of guest code between them. Where
++ * there is no such timer, as before. (util/qemu-timer.c does the same for the main loop, which runs the PIT.)
++ */
++#define VIRARTH_IPS_NAP_NS 500000
++#define VIRARTH_IPS_NAP_MIN_NS 200000
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#endif
++
++static bool virarth_ips_nap(int64_t debt_ns)
++{
++    static HANDLE timer;
++    static bool tried;
++    LARGE_INTEGER due;
++
++    if (!tried) {
++        tried = true;
++        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
++    }
++    if (!timer) {
++        return false;
++    }
++    if (debt_ns >= VIRARTH_IPS_NAP_MIN_NS) {
++        due.QuadPart = -(MIN(debt_ns, VIRARTH_IPS_NAP_NS) / 100);     /* relative, in 100 ns units */
++        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
++            WaitForSingleObject(timer, INFINITE);
++        }
++    }
++    return true;
++}
++#endif
++
++static inline bool virarth_ips_nap_ok(int64_t debt_ns)
++{
++#ifdef _WIN32
++    return virarth_ips_nap(debt_ns);
++#else
++    return false;
++#endif
++}
++
+ static void virarth_ips_throttle(CPUState *cpu)
+ {
+     static int64_t tokens, last_ns;
+@@ -946,7 +993,9 @@
+     }
+     if (tokens < 0) {
+         int64_t debt_ns = -tokens * NANOSECONDS_PER_SECOND / rate;
+-        if (debt_ns >= SCALE_MS) {
++        if (!precise && virarth_ips_nap_ok(debt_ns)) {
++            /* slept (or will, once the debt is big enough) in short pieces: _WIN32 above */
++        } else if (debt_ns >= SCALE_MS) {
+             g_usleep(debt_ns / SCALE_US);
+         } else if (precise) {
+             int64_t until = now + debt_ns;

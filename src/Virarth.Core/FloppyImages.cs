@@ -4,14 +4,8 @@ using System.Text;
 
 namespace Virarth;
 
-/// <summary>
-/// Floppy images QEMU's floppy controller can't read as they are. Japanese software often came on 1.23MB
-/// "2HD" disks (77 cylinders, 2 heads, 8 sectors of 1024 bytes: PC-98 and 3-mode DOS/V drives), but QEMU's
-/// controller only does 512-byte sectors: the guest sees garbage (a broken label, a 340KB disk, a mangled FAT)
-/// and programs such as File Manager may crash on it. Such an image is repacked, file by file, into a 1.44MB
-/// FAT12 image in Virarth's floppy-cache folder, and QEMU gets that copy. The source image is never written;
-/// the guest's writes go to the copy (kept while the source is unchanged).
-/// </summary>
+/// <summary>Repacks 1.23MB "2HD" images (1024-byte sectors, which QEMU's floppy controller can't do) file by file
+/// into a cached 1.44MB copy for QEMU; the source image is never written.</summary>
 public static class FloppyImages
 {
     const int SrcSectorSize = 1024, SrcSectors = 1232;
@@ -21,8 +15,7 @@ public static class FloppyImages
     const int FatStart = Sector, RootStart = (1 + 2 * SectorsPerFat) * Sector, DataStart = RootStart + RootEntries * 32;
     const int Clusters = (TotalSectors * Sector - DataStart) / Sector;
 
-    /// <summary>The image to give QEMU for <paramref name="path"/>: the path itself, or a 1.44MB repacked copy
-    /// of a 1.23MB image. If repacking fails the original is used (as before).</summary>
+    /// <summary>The path itself, or a 1.44MB copy of a 1.23MB image (the original if repacking fails).</summary>
     public static string ForQemu(string path)
     {
         try
@@ -40,7 +33,7 @@ public static class FloppyImages
             var copy = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(full)}-1440-{key}.img");
             if (File.Exists(copy))
             {
-                // Used now: kept another KeepFor (a VM that has it open may refuse; it is in use then anyway).
+                // Used now: kept another KeepFor.
                 try { File.SetLastWriteTimeUtc(copy, DateTime.UtcNow); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 return copy;
@@ -64,8 +57,7 @@ public static class FloppyImages
     /// <summary>How long a copy is kept after it was last put in a drive (or written by a guest).</summary>
     static readonly TimeSpan KeepFor = TimeSpan.FromDays(3);
 
-    /// <summary>Deletes the copies not used for <see cref="KeepFor"/>. One a running VM still has open can't be
-    /// deleted and stays; what a guest wrote to a deleted copy is gone (the source image never had it).</summary>
+    /// <summary>Deletes the copies unused for <see cref="KeepFor"/>; one a running VM holds open stays.</summary>
     static void Prune(string dir)
     {
         if (!Directory.Exists(dir)) return;
@@ -187,7 +179,7 @@ public static class FloppyImages
         (label ?? "NO NAME    "u8.ToArray()).AsSpan(0, 11).CopyTo(b[43..]);
         "FAT12   "u8.CopyTo(b[54..]);
 
-        // Not a system disk (the original wasn't bootable on a PC either): print a note, wait for a key, reboot.
+        // Not a system disk: print a note, wait for a key, int 19h.
         byte[] code =
         [
             0xFC,                   // cld

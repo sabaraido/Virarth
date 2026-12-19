@@ -9,7 +9,7 @@ rm -rf "$T"; mkdir -p "$T"; cd "$T" || exit 1
 fail=0
 check() { if [ "$1" != 0 ]; then echo "FAIL: $2"; fail=1; else echo "ok: $2"; fi; }
 
-both() {   # both <qemu-io commands...>: run on raw and vrd
+both() {
     local args=()
     for c in "$@"; do args+=(-c "$c"); done
     "$IO" -f raw "${args[@]}" raw.img >/dev/null || return 1
@@ -28,7 +28,6 @@ both "write -P 0x5a 120k 30k" "write -P 0x01 65536 1"; same "overwrites, odd siz
 "$IO" -f vrd -c "read -P 0xaa 0 64k" -c "read -P 0 64k 36k" -c "read -P 0xcc 1073741312 512" d.vrd | grep -c "read" >/dev/null
 "$IO" -f vrd -c "read -P 0xaa 0 64k" d.vrd | grep -q "Pattern verification failed"; [ $? = 1 ]; check $? "pattern read back"
 
-# random workload
 for i in $(seq 1 40); do
     off=$(( (RANDOM * 32768 + RANDOM) % (1073741824 - 300000) ))
     len=$(( (RANDOM % 200000) + 1 ))
@@ -38,7 +37,6 @@ same "40 random writes"
 
 "$IMG" check d.vrd; check $? "check"
 
-# snapshots
 "$IMG" snapshot -c s1 d.vrd; check $? "snapshot -c s1"
 cp raw.img raw-s1.img
 both "write -P 0x11 0 64k" "write -P 0x22 500M 1M"; same "writes after s1 (copy on write)"
@@ -62,7 +60,6 @@ same "after deleting both snapshots"
 ls -l d.vrd | awk '{print "file size after deletes:", $5}'
 both "write -P 0x55 0 1M"; same "writes after deletes (clusters owned again)"
 
-# convert both ways
 "$IMG" convert -O vrd raw.img conv.vrd; check $? "convert raw -> vrd"
 "$IMG" compare -q -f raw -F vrd raw.img conv.vrd; check $? "converted equals"
 ls -l raw.img conv.vrd | awk '{print $5, $9}'

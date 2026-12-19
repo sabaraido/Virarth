@@ -1,0 +1,75 @@
+Virarth: with WHPX and QEMU's own APIC (kernel-irqchip=off), an interrupt is not injected while an exception
+set in WHvRegisterPendingEvent has not been delivered yet. When an emulated instruction faulted (part way
+through a rep movs to VGA memory) and the run was then canceled, the next entry also got an interrupt in
+WHvRegisterPendingInterruption: Hyper-V delivered one of the two and dropped the other, while QEMU's APIC already
+had the interrupt in service, so everything of its priority and below waited for good. Windows NT 4.0's setup
+hung in about 3 runs in 10 with the IDE vector 0xB1 stuck in the ISR; 10 of 10 ran through with this.
+Apply after virarth-lsi-status-bits.patch.
+
+--- a/include/system/whpx-common.h
++++ b/include/system/whpx-common.h
+@@ -9,6 +9,8 @@
+     bool ready_for_pic_interrupt;
+     uint64_t tpr;
+     bool interruption_pending;
++    /* Virarth: an exception set in WHvRegisterPendingEvent may not have been delivered yet (see pre_run) */
++    bool event_pending;
+     /* Virarth: set from just before pre_run until WHvRunVirtualProcessor returns (whpx_kick_vcpu_thread) */
+     int in_run;
+     /* Must be the last field as it may have a tail */
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1228,6 +1228,7 @@
+     reg.ExceptionEvent.ErrorCode = ctx->ErrorCode;
+     reg.ExceptionEvent.ExceptionParameter = ctx->ExceptionParameter;
+     whpx_set_reg(cpu, WHvRegisterPendingEvent, reg);
++    cpu->accel->event_pending = true;
+ }
+ 
+ static void whpx_inject_back_db(CPUState *cpu)
+@@ -1253,6 +1254,7 @@
+     reg.ExceptionEvent.ErrorCode = ctx->ErrorCode;
+     reg.ExceptionEvent.ExceptionParameter = ctx->ExceptionParameter;
+     whpx_set_reg(cpu, WHvRegisterPendingEvent, reg);
++    cpu->accel->event_pending = true;
+ }
+ 
+ static void handle_io(CPUState *env, uint16_t port, void *buffer,
+@@ -2963,7 +2965,14 @@
+ 
+     /* Get pending hard interruption or replay one that was overwritten */
+     if (!whpx_irqchip_in_kernel()) {
+-        if (!vcpu->interruption_pending &&
++        /*
++         * Virarth: not while an exception set in WHvRegisterPendingEvent (an emulated instruction faulted, e.g.
++         * part way through a rep movs to VGA memory) has not been delivered yet. Hyper-V delivers one of the two
++         * and drops the other, and QEMU's APIC already has the interrupt in service: everything of its priority
++         * and below then waited for good (Windows NT 4.0 setup hung with the IDE vector 0xB1 in the ISR,
++         * kernel-irqchip=off). The interrupt stays requested and goes in once the exception is delivered.
++         */
++        if (!vcpu->interruption_pending && !vcpu->event_pending &&
+             vcpu->interruptable && (env->eflags & IF_MASK)
+             && (vcpu->tpr < irr || irr == 0)) {
+             assert(!new_int.InterruptionPending);
+@@ -3071,6 +3080,13 @@
+ 
+     vcpu->interruption_pending =
+         vcpu->exit_ctx.VpContext.ExecutionState.InterruptionPending;
++    if (vcpu->event_pending) {
++        /* Virarth: ExecutionState.InterruptionPending does not cover a pending exception (see pre_run) */
++        WHV_REGISTER_VALUE ev;
++
++        whpx_get_reg(cpu, WHvRegisterPendingEvent, &ev);
++        vcpu->event_pending = ev.ExceptionEvent.EventPending;
++    }
+ 
+     vcpu->interruptable =
+         !vcpu->exit_ctx.VpContext.ExecutionState.InterruptShadow;
+@@ -3133,6 +3149,7 @@
+             reg.ExceptionEvent.ExceptionParameter = env->exception_payload;
+         }
+         whpx_set_reg(cpu, WHvRegisterPendingEvent, reg);
++        cpu->accel->event_pending = true;
+     }
+ }
+ 

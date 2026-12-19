@@ -1,10 +1,4 @@
-# Builds the Virarth Tools guest files into agent\out\:
-#   VIRAGT.EXE  with Zig (clang + lld, mingw import libs). Requires zig on PATH (winget install zig.zig).
-#   VIRHLT.VXD  with Open Watcom v2 (wasm + wlink). Looked up in $env:WATCOM, then ~\watcom;
-#                 skipped with a warning if missing (the agent works without it, it just doesn't halt).
-#   INSTALL.EXE  the installer on the MS-DOS / Windows 3.1 Tools floppy, also with Open Watcom (16-bit DOS).
-#   VIRAGT16.EXE the Windows 3.1 agent (16-bit Windows), also with Open Watcom.
-#   VIRSF.EXE    the MS-DOS / Windows 3.1 shared folder (DOS TSR, agent\virsf), also with Open Watcom.
+﻿# Builds the Tools guest files into agent\out\: zig on PATH; Open Watcom v2 ($env:WATCOM or ~\watcom) optional.
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $out = Join-Path $here 'out'
@@ -12,7 +6,6 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'VIRAGT.EXE'
 
 $obj = Join-Path $out 'virarthagent.o'
-# Compile with the mingw headers, then link without any C runtime.
 & zig cc -c -target x86-windows-gnu -mcpu=pentium -Os -fno-builtin -fno-stack-protector -mno-stack-arg-probe `
     -o $obj (Join-Path $here 'virarthagent.c')
 if ($LASTEXITCODE -ne 0) { throw 'compile failed' }
@@ -35,7 +28,63 @@ foreach ($off in 40, 48) {        # MajorOperatingSystemVersion, MajorSubsystemV
 [IO.File]::WriteAllBytes($exe, $b)
 Remove-Item (Join-Path $out '*.pdb') -ErrorAction SilentlyContinue
 
-# VIRHLT.VXD: a dynamic VxD (LE format), which only Open Watcom's linker still produces.
+# VIRVGA.SYS + VIRVGAD.DLL (NT display driver): kernel images, no C runtime, DDK headers from zig's mingw-w64.
+$vv = Join-Path $here 'virvga'
+$ddk = Join-Path (Split-Path (Get-Command zig).Source) 'lib\libc\include\any-windows-any\ddk'
+$kcc = @('cc', '-target', 'x86-windows-gnu', '-mcpu=pentium2', '-Os', '-fno-builtin', '-fno-stack-protector',
+         '-mno-stack-arg-probe', '-Wall', '-Wno-unused-parameter', '-I', (Join-Path $vv 'include'), '-isystem', $ddk)
+foreach ($c in 'virvga', 'virvgad') {
+    & zig @kcc -c -o (Join-Path $out "$c.o") (Join-Path $vv "$c.c")
+    if ($LASTEXITCODE -ne 0) { throw "compile failed ($c.c)" }
+}
+& zig cc -target x86-windows-gnu -nostdlib '-Wl,--subsystem,native' '-Wl,--entry,DriverEntry@8' `
+    -o (Join-Path $out 'VIRVGA.SYS') (Join-Path $out 'virvga.o') -lvideoprt
+if ($LASTEXITCODE -ne 0) { throw 'link failed (VIRVGA.SYS)' }
+# RCDATA 1, which NT 4.0 needs.
+& zig rc /:no-preprocess /fo (Join-Path $out 'virvgad.res') (Join-Path $vv 'virvgad.rc')
+if ($LASTEXITCODE -ne 0) { throw 'resource compile failed (virvgad.rc)' }
+& zig cc -target x86-windows-gnu -nostdlib -shared '-Wl,--subsystem,native' '-Wl,--entry,DrvEnableDriver@12' `
+    -o (Join-Path $out 'VIRVGAD.DLL') (Join-Path $out 'virvgad.o') (Join-Path $out 'virvgad.res') -lwin32k
+if ($LASTEXITCODE -ne 0) { throw 'link failed (VIRVGAD.DLL)' }
+Remove-Item (Join-Path $out '*.o'), (Join-Path $out '*.res'), (Join-Path $out 'VIRVGA*.lib'), (Join-Path $out '*.pdb') -ErrorAction SilentlyContinue
+# OS/subsystem version 4.0 and the PE checksum kernel images should carry.
+Add-Type -Namespace Virarth -Name ImageHlp -MemberDefinition @'
+[DllImport("imagehlp.dll")] public static extern IntPtr CheckSumMappedFile(IntPtr b, uint len, out uint hdr, out uint sum);
+'@
+foreach ($f in 'VIRVGA.SYS', 'VIRVGAD.DLL') {
+    $path = Join-Path $out $f
+    $b = [IO.File]::ReadAllBytes($path)
+    $opt = [BitConverter]::ToInt32($b, 0x3C) + 24
+    foreach ($off in 40, 48) {
+        [BitConverter]::GetBytes([uint16]4).CopyTo($b, $opt + $off)
+        [BitConverter]::GetBytes([uint16]0).CopyTo($b, $opt + $off + 2)
+    }
+    [BitConverter]::GetBytes([uint32]0).CopyTo($b, $opt + 64)
+    $h = [Runtime.InteropServices.GCHandle]::Alloc($b, 'Pinned')
+    try { $hdr = 0; $sum = 0; [void][Virarth.ImageHlp]::CheckSumMappedFile($h.AddrOfPinnedObject(), $b.Length, [ref]$hdr, [ref]$sum) }
+    finally { $h.Free() }
+    [BitConverter]::GetBytes([uint32]$sum).CopyTo($b, $opt + 64)
+    [IO.File]::WriteAllBytes($path, $b)
+}
+Copy-Item (Join-Path $vv 'VIRVGA.INF') $out
+# VVINST.EXE (newdev.dll: Windows 2000 and later).
+& zig cc -c -target x86-windows-gnu -mcpu=pentium2 -Os -fno-builtin -fno-stack-protector -mno-stack-arg-probe `
+    -o (Join-Path $out 'vvinst.o') (Join-Path $vv 'vvinst.c')
+if ($LASTEXITCODE -ne 0) { throw 'compile failed (vvinst.c)' }
+& zig cc -target x86-windows-gnu -nostdlib '-Wl,--subsystem,windows' '-Wl,--entry,entry@0' `
+    -o (Join-Path $out 'VVINST.EXE') (Join-Path $out 'vvinst.o') -lnewdev -lsetupapi -luser32 -lkernel32
+if ($LASTEXITCODE -ne 0) { throw 'link failed (VVINST.EXE)' }
+Remove-Item (Join-Path $out 'vvinst.o')
+Remove-Item (Join-Path $out 'VVINST.pdb') -ErrorAction SilentlyContinue
+$b = [IO.File]::ReadAllBytes((Join-Path $out 'VVINST.EXE'))
+$opt = [BitConverter]::ToInt32($b, 0x3C) + 24
+foreach ($off in 40, 48) {
+    [BitConverter]::GetBytes([uint16]5).CopyTo($b, $opt + $off)
+    [BitConverter]::GetBytes([uint16]0).CopyTo($b, $opt + $off + 2)
+}
+[IO.File]::WriteAllBytes((Join-Path $out 'VVINST.EXE'), $b)
+
+# VIRHLT.VXD: dynamic VxD (LE), only Open Watcom's linker produces it.
 $watcom = @($env:WATCOM, (Join-Path $HOME 'watcom')) |
     Where-Object { $_ -and (Test-Path (Join-Path $_ 'binnt64\wlink.exe')) } | Select-Object -First 1
 if ($watcom) {
@@ -59,22 +108,19 @@ if ($watcom) {
         Pop-Location
     }
 
-    # INSTALL.EXE: a 16-bit DOS program (large model, so the text files it edits fit in memory).
     Push-Location $out
     try {
-        # wcl runs the compiler (wcc) and linker from PATH; quoted options, or PowerShell splits -fe=INSTALL.EXE.
+        # quoted options, or PowerShell splits -fe=INSTALL.EXE
         $env:INCLUDE = Join-Path $watcom 'h'
         $env:PATH = (Join-Path $watcom 'binnt64') + ';' + $env:PATH
-        # -k: a 16 KB stack (the default 2 KB overflowed: the line tables for SYSTEM.INI live on it)
+        # -k16384: the default 2 KB stack overflowed
         & wcl.exe '-q' '-bt=dos' '-ml' '-os' '-w4' '-k16384' '-fe=INSTALL.EXE' (Join-Path $here 'dosinst.c')
         if ($LASTEXITCODE -ne 0) { throw 'wcl failed (dosinst.c)' }
-        # VIRAGT16.EXE: the Windows 3.1 agent, a 16-bit Windows program (large model; -zW: Windows prologues).
         $env:INCLUDE = (Join-Path $watcom 'h') + ';' + (Join-Path $watcom 'h\win')
         & wcl.exe '-q' '-bt=windows' '-l=windows' '-ml' '-zW' '-os' '-w4' '-k16384' '-fe=VIRAGT16.EXE' (Join-Path $here 'viragt16.c')
         if ($LASTEXITCODE -ne 0) { throw 'wcl failed (viragt16.c)' }
 
-        # VIRSF.EXE: the DOS shared folder (a network redirector TSR based on EtherDFS, agent\virsf). Its messages
-        # are generated as code (genmsg, run here as a Windows console program) into out\msg.
+        # VIRSF.EXE (DOS shared folder TSR): messages generated into out\msg by genmsg
         $virsf = Join-Path $here 'virsf'
         New-Item -ItemType Directory -Force msg | Out-Null
         $env:INCLUDE = (Join-Path $watcom 'h') + ';' + (Join-Path $watcom 'h\nt')
@@ -84,8 +130,7 @@ if ($watcom) {
         if ($LASTEXITCODE -ne 0) { throw 'genmsg failed' }
         & wasm.exe '-q' '-0' (Join-Path $virsf 'chint086.asm') '-fo=chint.obj' '-ms'
         if ($LASTEXITCODE -ne 0) { throw 'wasm failed (chint086.asm)' }
-        # -3: 386 code (Virarth's guests are 486 and up; REP OUTSW/INSW need a 186); -s: no stack checks (the
-        # resident code must not call the C library); -k1024: the transient stack, which DATASEGSZ must cover
+        # -s: the resident code must not call the C library; -k1024: DATASEGSZ must cover the transient stack
         $env:INCLUDE = Join-Path $watcom 'h'
         & wcl.exe '-q' '-bt=dos' '-ms' '-3' '-s' '-d0' '-os' '-w4' '-k1024' '-fm=virsf.map' '-fe=VIRSF.EXE' "-i=$out" (Join-Path $virsf 'virsf.c') chint.obj
         if ($LASTEXITCODE -ne 0) { throw 'wcl failed (virsf.c)' }

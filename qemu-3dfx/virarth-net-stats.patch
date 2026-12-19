@@ -1,0 +1,48 @@
+Virarth: counts the bytes each NIC received and sent; "info network" shows them on the NIC's line
+(virarth-rx=, virarth-tx=, and virarth-link= 1 or 0) for the GUI's network lamp and cable state.
+Apply after virarth-whpx-excp-nr.patch.
+
+--- a/include/net/net.h
++++ b/include/net/net.h
+@@ -131,6 +131,8 @@
+     bool do_not_pad; /* do not pad to the minimum ethernet frame length */
+     bool is_datapath;
+     QTAILQ_HEAD(, NetFilterState) filters;
++    /* Virarth: bytes a NIC received and sent, for the GUI's activity lamp ("info network") */
++    uint64_t virarth_rx, virarth_tx;
+ };
+ 
+ typedef QTAILQ_HEAD(NetClientStateList, NetClientState) NetClientStateList;
+--- a/net/net.c
++++ b/net/net.c
+@@ -876,6 +876,13 @@
+ 
+     if (ret == 0) {
+         nc->receive_disabled = 1;
++    } else if (ret > 0) {
++        if (nc->info->type == NET_CLIENT_DRIVER_NIC) {
++            nc->virarth_rx += ret;
++        }
++        if (sender && sender->info->type == NET_CLIENT_DRIVER_NIC) {
++            sender->virarth_tx += ret;
++        }
+     }
+ 
+     return ret;
+@@ -1552,10 +1559,15 @@
+ {
+     NetFilterState *nf;
+ 
+-    monitor_printf(mon, "%s: index=%d,type=%s,%s\n", nc->name,
++    monitor_printf(mon, "%s: index=%d,type=%s,%s", nc->name,
+                    nc->queue_index,
+                    NetClientDriver_str(nc->info->type),
+                    nc->info_str);
++    if (nc->info->type == NET_CLIENT_DRIVER_NIC) {
++        monitor_printf(mon, ",virarth-rx=%" PRIu64 ",virarth-tx=%" PRIu64 ",virarth-link=%d",
++                       nc->virarth_rx, nc->virarth_tx, !nc->link_down);
++    }
++    monitor_printf(mon, "\n");
+     if (!QTAILQ_EMPTY(&nc->filters)) {
+         monitor_printf(mon, "filters:\n");
+     }

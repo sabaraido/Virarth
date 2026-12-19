@@ -23,18 +23,19 @@ public static partial class VmOps
 {
     public static VmConfig Create(string name, Preset preset, int? ramMb = null, string? diskSize = null,
                                   string? speed = null, string? vga = null, bool sound = true, string? cpu = null,
-                                  string? accel = null)
+                                  string? accel = null, string? soundCard = null)
     {
         CheckName(name);
         if (VmStore.Exists(name)) throw new VirarthException($"VM '{name}' already exists.");
         var vm = VmConfig.FromPreset(name, preset);
-        // NT 4.0 and Windows 2000 start on WHPX (the user's choice, 2026-12-05), where the host can run it
+        // NT 4.0 and Windows 2000 default to WHPX when the host has it.
         vm.Accel = accel is not null ? CheckAccel(accel) : preset.Accel == "whpx" && WhpxAvailable() ? "whpx" : "tcg";
         if (ramMb is { } ram) vm.RamMb = CheckRam(ram);
         if (speed is not null) vm.Speed = CheckSpeed(speed);
         if (vga is not null) vm.Vga = CheckVga(vga);
         if (cpu is not null) vm.Cpu = CpuModels.Check(cpu, vm.Preset, vm.Accel);
         vm.Sound = sound;
+        if (soundCard is not null) vm.SoundCard = CheckSoundCard(soundCard, vm.Preset);
 
         VmStore.Save(vm);
         // VRD: Virarth's own format, fast with writeback and safe when QEMU or the host dies (docs/vrd-format.md).
@@ -43,17 +44,16 @@ public static partial class VmOps
         return vm;
     }
 
-    /// <summary>
-    /// Reads a VM's settings file (a vm.json, from another Virarth or written by ExportConfig) for Import. Paths it
-    /// names that are not on this PC (CD, floppy, shared folder) are dropped. Throws when it is not one.
-    /// </summary>
+    /// <summary>Reads a .vrx (or an old vm.json) for Import; paths not on this PC (CD, floppy, share) are dropped. Throws when it isn't one.</summary>
     public static VmConfig ReadConfig(string path)
     {
         VmConfig? vm;
-        try { vm = System.Text.Json.JsonSerializer.Deserialize<VmConfig>(File.ReadAllText(path)); }
+        var text = File.ReadAllText(path);
+        try { vm = Vrx.Looks(text) ? Vrx.Read(text) : System.Text.Json.JsonSerializer.Deserialize<VmConfig>(text); }
         catch (System.Text.Json.JsonException) { vm = null; }
+        if (vm is not null && vm.Name.Length == 0) vm.Name = Path.GetFileNameWithoutExtension(path);
         if (vm is null || Presets.Find(vm.Preset) is null || vm.RamMb == 0)
-            throw new VirarthException($"'{Path.GetFileName(path)}' is not a Virarth VM settings file (vm.json).");
+            throw new VirarthException($"'{Path.GetFileName(path)}' is not a Virarth VM settings file (.vrx).");
         vm.LegacyQemu = null;
         if (vm.Cd is not null && !File.Exists(vm.Cd)) vm.Cd = null;
         if (vm.Floppy is not null && !File.Exists(vm.Floppy)) vm.Floppy = null;
@@ -68,11 +68,8 @@ public static partial class VmOps
         return new[] { "disk.vrd", "disk.qcow2" }.Select(f => Path.Combine(dir, f)).FirstOrDefault(File.Exists);
     }
 
-    /// <summary>
-    /// Makes a VM from imported settings: everything as in the file, under a new name. With a disk (a copy of the one
-    /// beside the settings file) Windows stays installed; otherwise a new empty disk of diskSize is made and the VM
-    /// starts as not installed. The copy can take long: call it off the UI thread.
-    /// </summary>
+    /// <summary>Makes a VM from imported settings under a new name, with a copy of the disk beside them or a new empty
+    /// one (then not installed). Slow: call it off the UI thread.</summary>
     public static VmConfig Import(VmConfig settings, string name, string? copyDisk, string diskSize)
     {
         CheckName(name);
@@ -82,7 +79,8 @@ public static partial class VmOps
         CheckRam(vm.RamMb);
         if (vm.Accel == "whpx" && !WhpxAvailable()) vm.Accel = "tcg";
         vm.Cpu = CpuModels.Check(vm.Cpu, vm.Preset, vm.Accel);
-        if (copyDisk is null) { vm.Installed = false; vm.FastCpuFixed = false; }
+        // A new disk gets a new Windows: it can have the PnP BIOS device list from the start (Vm.PnpBios).
+        if (copyDisk is null) { vm.Installed = false; vm.FastCpuFixed = false; vm.PnpBios = Presets.UsesPnpBios(vm.Preset); }
         VmStore.Save(vm);
         try
         {
@@ -104,16 +102,12 @@ public static partial class VmOps
     {
         var vm = VmStore.Load(name);
         vm.Installed = false; vm.FastCpuFixed = false;   // they describe the disk, which stays here
-        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(vm, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        vm.Disconnected = null; vm.RecentCds = null; vm.RecentFloppies = null;
+        File.WriteAllText(path, Vrx.Write(vm), new System.Text.UTF8Encoding(true));
     }
 
-    /// <summary>
-    /// Changes the Windows the VM runs (after an upgrade in the guest, 95 → 98 say), so that what follows the
-    /// preset follows the new one: the period speed, the Win95 fast-CPU cap, Win3.1's precise retrace and AdLib,
-    /// Win2000's MPU-401, the Tools disk. The hardware (CPU, VGA, NIC, ACPI) stays, since the installed Windows has
-    /// its drivers; only a CPU too old for the new Windows becomes the preset's. Returns a note for the user, or null.
-    /// Takes effect at the next start.
-    /// </summary>
+    /// <summary>Changes the VM's Windows (e.g. after a 95 -> 98 upgrade): preset-dependent options follow, the hardware
+    /// stays (a CPU too old becomes the preset's). Returns a note or null; takes effect at the next start.</summary>
     public static string? ChangePreset(VmConfig vm, string presetId)
     {
         var p = Presets.Find(presetId)
@@ -146,6 +140,15 @@ public static partial class VmOps
     public static string CheckVga(string vga) =>
         vga is "cirrus" or "std" ? vga : throw new VirarthException("VGA must be cirrus or std.");
 
+    public static string CheckSoundCard(string card, string preset) =>
+        card switch
+        {
+            "sb16" => card,
+            "ac97" when Presets.AllowsAc97(preset) => card,
+            "ac97" => throw new VirarthException("Windows 3.1 has no AC97 (a PCI card): keep the Sound Blaster 16."),
+            _ => throw new VirarthException("The sound card must be sb16 or ac97."),
+        };
+
     public static string CheckAccel(string accel) =>
         accel is "tcg" or "whpx" ? accel : throw new VirarthException("accel must be tcg or whpx.");
 
@@ -160,25 +163,26 @@ public static partial class VmOps
     public static List<MissingFile> MissingFiles(VmConfig vm)
     {
         var missing = new List<MissingFile>();
-        var disk = VmStore.DiskPath(vm.Name);
-        if (!File.Exists(disk)) missing.Add(new("disk", disk));
-        if (vm.Cd is { } cd && !File.Exists(cd)) missing.Add(new("cd", cd));
-        if (vm.Floppy is { } fd && !File.Exists(fd)) missing.Add(new("floppy", fd));
+        foreach (var disk in VmStore.Disks(vm))
+            if (!File.Exists(disk)) missing.Add(new("disk", disk));
+        if (vm.Cd is { } cd && vm.CdDrive && !File.Exists(cd)) missing.Add(new("cd", cd));
+        if (vm.Cd2 is { } cd2 && vm.CdDrive && vm.CdDrive2 && !File.Exists(cd2)) missing.Add(new("cd", cd2));
+        if (vm.Floppy is { } fd && vm.FloppyDrives > 0 && !File.Exists(fd)) missing.Add(new("floppy", fd));
+        if (vm.FloppyB is { } fdb && vm.FloppyDrives > 1 && !File.Exists(fdb)) missing.Add(new("floppy", fdb));
         if (vm.Share is { } share && !Directory.Exists(share)) missing.Add(new("share", share));
         return missing;
     }
 
-    /// <summary>
-    /// Why the VM can't start booting from <paramref name="boot"/>, or null. Booting from a CD or floppy that isn't
-    /// there only got the BIOS's "no bootable device": the VM ran, nothing booted, and with no Tools agent a
-    /// shutdown waited forever.
-    /// </summary>
+    /// <summary>Why the VM can't boot from <paramref name="boot"/> (e.g. a missing CD or floppy image), or null.</summary>
     public static string? CannotBoot(VmConfig vm, string boot)
     {
         var missing = MissingFiles(vm);
         if (missing.FirstOrDefault(m => m.Kind == "disk") is { } disk) return $"The VM's disk is missing: {disk.Path}";
         return boot switch
         {
+            "cd" when !vm.CdDrive => "The VM has no CD drive (add one in its settings).",
+            "floppy" when vm.FloppyDrives <= 0 => "The VM has no floppy drive (add one in its settings).",
+            "disk" when VmStore.Disks(vm).Count == 0 => "The VM has no hard disk to boot from (add one in its settings, or boot from a CD).",
             "cd" when vm.Cd is null => "There is no ISO in the CD drive to boot from.",
             "cd" when missing.Any(m => m.Kind == "cd") => $"The CD image to boot from is missing: {vm.Cd}",
             "floppy" when vm.Floppy is null => "There is no image in the floppy drive to boot from.",
@@ -198,25 +202,32 @@ public static partial class VmOps
     /// <summary>Asks the guest to shut down; false when the agent isn't connected.</summary>
     public static bool Shutdown(string name) => AgentBridge.TryRequest(name, "shutdown", 2000) == "ok";
 
-    /// <summary>
-    /// Why WHPX is not recommended for this OS (it still starts), or null. MS-DOS, Windows 3.1 and 9x lean on the
-    /// 8086-era machine that WHPX handles worst: EMM386 got no EMS page frame, Windows 3.1's enhanced mode needed a
-    /// QEMU fix to start at all, the native speed breaks old programs (Runtime error 200, Win95's fast-CPU
-    /// protection error) and there is no period speed.
-    /// </summary>
+    /// <summary>Why WHPX is not recommended for this OS, or null: DOS, 3.1 and 9x lean on 8086-era behavior WHPX
+    /// handles worst, native speed breaks old programs, and there is no period speed.</summary>
     public static string? WhpxNotRecommended(string preset) => preset is "win31" or "win95" or "win98" or "winme"
         ? "MS-DOS・Windows 3.1・Windows 9x（95・98・Me）の WHPX はサポート外です。起動はできますが、不具合があっても直しません（EMM386 の EMS が使えない、CPU が速すぎて古いソフトが止まる、当時並の速さにできない、などがわかっています）。TCG で使ってください。"
         : null;
 
-    /// <summary>The CPU speed setting (VmConfig.CpuSpeed): normal or period.</summary>
-    public static string CheckCpuSpeed(string speed) =>
-        speed is "normal" or "period" ? speed : throw new VirarthException("cpu-speed must be normal or period.");
+    /// <summary>Why TCG is not recommended for this OS, or null: NT 4.0 and 2000 run well on WHPX.</summary>
+    public static string? TcgNotRecommended(string preset) => preset is "nt4" or "win2000"
+        ? "Windows NT 4.0・2000 のエミュレーション（TCG、当時並の速さも含む）は非推奨です。起動はできますが遅く、2000 では動画が乱れることがわかっています。この PC で WHPX が使えるなら、仮想化（WHPX）・速さノーマルにしてください。"
+        : null;
 
-    /// <summary>
-    /// Puts an ISO in the CD drive, or empties it (iso null), stopped or running: it is kept in vm.json, and a
-    /// running VM's drive changes at once. Returns true when it was changed in a running VM.
-    /// </summary>
-    public static bool SetCd(string name, string? iso)
+    /// <summary>The CPU speed setting (VmConfig.CpuSpeed): normal or period.</summary>
+    public static string CheckCpuSpeed(string speed, string preset) =>
+        speed switch
+        {
+            "normal" => speed,
+            "period" when Presets.AllowsPeriod(preset) => speed,
+            "period" => throw new VirarthException("No period speed for Windows XP (a late-XP PC is faster than emulation can go)."),
+            _ => throw new VirarthException("cpu-speed must be normal or period."),
+        };
+
+    public static int CheckCores(int cores) =>
+        cores is >= 1 and <= 4 ? cores : throw new VirarthException("cores must be 1 to 4.");
+
+    /// <summary>Sets or empties (iso null) the CD drive, in vm.json and at once if running; true when a running VM changed.</summary>
+    public static bool SetCd(string name, string? iso, int drive = 0)
     {
         if (iso is not null)
         {
@@ -224,19 +235,37 @@ public static partial class VmOps
             if (!File.Exists(iso)) throw new VirarthException($"File not found: {iso}");
         }
         var vm = VmStore.Load(name);
-        vm.Cd = iso;
+        if (iso is not null && !vm.CdDrive) throw new VirarthException($"'{name}' has no CD drive. Add one in its settings.");
+        if (drive == 1 && !(vm.CdDrive && vm.CdDrive2)) throw new VirarthException($"'{name}' has no second CD drive. Add one in its settings.");
+        if (drive == 1) vm.Cd2 = iso; else vm.Cd = iso;
+        if (iso is not null) vm.RecentCds = VmConfig.AddRecent(vm.RecentCds, iso);
         VmStore.Save(vm);
-        var reply = AgentBridge.TryRequest(name, iso is null ? "eject" : $"cd {iso}", 15000);
+        var two = drive == 1 ? "2" : "";
+        var reply = AgentBridge.TryRequest(name, iso is null ? "eject" + two : $"cd{two} {iso}", 15000);
         if (reply?.StartsWith("error ") == true)
             throw new VirarthException($"The CD could not be changed while '{name}' runs: {reply[6..]}");
         return reply == "ok";
     }
 
-    /// <summary>
-    /// Puts a floppy image (raw, e.g. a 1.44MB .img) in drive A:, or empties it (image null), like SetCd.
-    /// Returns true when it was changed in a running VM.
-    /// </summary>
-    public static bool SetFloppy(string name, string? image)
+    /// <summary>Connects (inserts the chosen image) or disconnects (ejects, the image stays chosen) a running VM's drive:
+    /// cd0, cd1, fd0, fd1. True when the VM took it.</summary>
+    public static bool ConnectMedia(string name, string slot, bool connect)
+    {
+        var vm = VmStore.Load(name);
+        var (image, insert, eject) = slot switch
+        {
+            "cd0" => (vm.Cd, "cd", "eject"), "cd1" => (vm.Cd2, "cd2", "eject2"),
+            "fd0" => (vm.Floppy, "floppy", "eject-floppy"), "fd1" => (vm.FloppyB, "floppyb", "eject-floppyb"),
+            _ => throw new ArgumentException(slot),
+        };
+        if (connect && image is null) return false;
+        var reply = AgentBridge.TryRequest(name, connect ? $"{insert} {image}" : eject, 15000);
+        if (reply?.StartsWith("error ") == true) throw new VirarthException($"The drive could not be changed while '{name}' runs: {reply[6..]}");
+        return reply == "ok";
+    }
+
+    /// <summary>Like SetCd, for drive A: (image null empties it).</summary>
+    public static bool SetFloppy(string name, string? image, int drive = 0)
     {
         if (image is not null)
         {
@@ -244,22 +273,19 @@ public static partial class VmOps
             if (!File.Exists(image)) throw new VirarthException($"File not found: {image}");
         }
         var vm = VmStore.Load(name);
-        vm.Floppy = image;
+        if (image is not null && vm.FloppyDrives <= drive) throw new VirarthException($"'{name}' has no floppy drive {(drive == 1 ? "B:" : "A:")}. Add one in its settings.");
+        if (drive == 1) vm.FloppyB = image; else vm.Floppy = image;
+        if (image is not null) vm.RecentFloppies = VmConfig.AddRecent(vm.RecentFloppies, image);
         VmStore.Save(vm);
-        var reply = AgentBridge.TryRequest(name, image is null ? "eject-floppy" : $"floppy {image}", 15000);
+        var b = drive == 1 ? "b" : "";
+        var reply = AgentBridge.TryRequest(name, image is null ? "eject-floppy" + b : $"floppy{b} {image}", 15000);
         if (reply?.StartsWith("error ") == true)
             throw new VirarthException($"The floppy could not be changed while '{name}' runs: {reply[6..]}");
         return reply == "ok";
     }
 
-    /// <summary>
-    /// Builds a fresh Virarth Tools CD for the VM and inserts it (at once if it runs). A running VM that has the
-    /// previous Tools CD in its drive holds the ISO open, so that one is ejected before the file is rewritten.
-    /// Windows 3.1 VMs get the MS-DOS Tools floppy in drive A: instead (Floppy true), and their VGA becomes "std":
-    /// the Tools' display driver (WINVBE) drives QEMU's standard VGA and shows a broken screen on the Cirrus card.
-    /// Returns the image, whether it went into a running VM, and whether the VGA was changed (QEMU picks that
-    /// up at its next start: a running VM has to be powered off and started again before INSTALL sees it).
-    /// </summary>
+    /// <summary>Builds a fresh Tools CD and inserts it (ejecting the old one first, which a running VM holds open). Windows
+    /// 3.1 gets the DOS Tools floppy and VGA "std" instead (WINVBE breaks on Cirrus), applied at the next start.</summary>
     public static ToolsResult InsertTools(string name)
     {
         var vm = VmStore.Load(name);
@@ -277,10 +303,9 @@ public static partial class VmOps
             Tools.BuildFloppy();
             return new(img, SetFloppy(name, img), true, vgaChanged);
         }
-        var iso = Tools.IsoPath(vm.Passthrough3d);
-        if (vm.Cd is { } cd && string.Equals(Path.GetFullPath(cd), iso, StringComparison.OrdinalIgnoreCase))
+        if (vm.Cd is { } cd && Tools.IsToolsIso(cd))
             SetCd(name, null);
-        Tools.BuildIso(vm.Passthrough3d);
+        var iso = Tools.BuildIso(vm.Passthrough3d);
         return new(iso, SetCd(name, iso), false, false);
     }
 
@@ -288,10 +313,7 @@ public static partial class VmOps
     /// clipboard sharing, setting the clock at start, halting the CPU when idle. They live in the guest.</summary>
     public static readonly string[] ToolsOptions = ["mouse", "clip", "time", "idle"];
 
-    /// <summary>
-    /// The running guest's Virarth Tools options, plus "d3d" (wine9x in SYSTEM, chosen in the guest's setup).
-    /// Null when the VM isn't running or its agent isn't connected.
-    /// </summary>
+    /// <summary>The running guest's Tools options plus "d3d"; null when not running or the agent isn't connected.</summary>
     public static Dictionary<string, bool>? GetToolsOptions(string name)
     {
         var reply = AgentBridge.TryRequest(name, "options", 5000);
@@ -320,6 +342,28 @@ public static partial class VmOps
         ? $"The Virarth Tools in '{name}' are too old to change options. Install the new ones (Virarth Tools CD)."
         : $"Virarth Tools in '{name}' did not take it: {reply}");
 
+    /// <summary>Saves the running VM for standby (Standby); throws when not running or saving failed (the VM goes on).</summary>
+    public static void Standby(string name)
+    {
+        if (Virarth.Standby.Blocker(VmStore.Load(name)) is { } blocked) throw new VirarthException(blocked);
+        switch (AgentBridge.TryRequest(name, "standby", 2000))
+        {
+            case null: throw new VirarthException($"VM '{name}' is not running.");
+            case "ok": return;
+            case var reply when reply.StartsWith("error "):
+                throw new VirarthException($"The state of '{name}' could not be saved (the VM goes on): {reply[6..]}");
+            case var reply: throw new VirarthException($"The state of '{name}' could not be saved: {reply}");
+        }
+    }
+
+    /// <summary>Disk operations that would leave a saved standby state unusable wait until it is resumed or thrown away.</summary>
+    public static void RequireNoStandby(string name)
+    {
+        if (Virarth.Standby.Exists(name))
+            throw new VirarthException($"'{name}' is in standby: its saved state goes with the disk as it is. Start it (it resumes) and shut it down, "
+                                       + $"or throw the state away (virarthctl standby {name} --discard), first.");
+    }
+
     /// <summary>Pulls the plug: QEMU exits at once and the guest's disk is left as after a power cut.</summary>
     public static bool Kill(string name) => AgentBridge.TryRequest(name, "kill", 2000) == "ok";
 
@@ -328,23 +372,17 @@ public static partial class VmOps
         if (State(name).Running) throw new VirarthException($"'{name}' is running. Shut it down first.");
     }
 
-    // ---- disk conversion (qemu-img convert) ----
-
     /// <param name="OldDisk">Where the disk it replaced was kept (renamed, not deleted), or null.</param>
-    /// <param name="LostSnapshots">Snapshots of the old disk that the new one doesn't have (convert copies only the
-    /// current state).</param>
+    /// <param name="LostSnapshots">Snapshots the new disk lacks (convert copies only the current state).</param>
     public sealed record ConvertResult(string Disk, string? OldDisk, IReadOnlyList<string> LostSnapshots);
 
-    /// <summary>
-    /// Gives the VM a VRD disk. Without source: converts its own disk.qcow2 (VMs made before VRD). With source: a disk
-    /// image from another emulator (VMware .vmdk, VirtualBox .vdi, Hyper-V / Virtual PC .vhd/.vhdx, qcow2, raw .img;
-    /// qemu-img finds the format) becomes the VM's disk. The disk it replaces is renamed to *.old, never deleted.
-    /// qemu-img writes its progress to the console.
-    /// </summary>
+    /// <summary>Gives the VM a VRD disk: converts its own disk.qcow2, or imports source (vmdk, vdi, vhd/vhdx, qcow2, raw;
+    /// qemu-img detects it). The disk it replaces is renamed to *.old, never deleted.</summary>
     public static ConvertResult ConvertDisk(string name, string? source = null)
     {
         VmStore.Load(name);                                  // the VM must exist
         RequireStopped(name);
+        RequireNoStandby(name);
         var current = VmStore.DiskPath(name);
         if (source is null)
         {
@@ -386,12 +424,29 @@ public static partial class VmOps
         return new ConvertResult(target, old, lost);
     }
 
+    /// <summary>Makes a new, empty VRD disk of <paramref name="sizeGb"/> GB in the VM's folder (disk2.vrd, disk3.vrd, ...)
+    /// and returns its path. It takes no room on the host until the guest writes to it.</summary>
+    public static string CreateExtraDisk(string name, int sizeGb)
+    {
+        if (sizeGb is < 1 or > 2048) throw new VirarthException("A new disk is 1 to 2048 GB.");
+        var dir = VmStore.VmDir(name);
+        Directory.CreateDirectory(dir);
+        string path;
+        for (var i = 2; File.Exists(path = Path.Combine(dir, $"disk{i}.vrd")); i++) { }
+        if (Qemu.Capture("qemu-img", ["create", "-q", "-f", "vrd", path, $"{sizeGb}G"]).Code != 0)
+            throw new VirarthException($"qemu-img could not create {path}.");
+        return path;
+    }
+
     /// <summary>The disk's size as the guest sees it, in bytes, or null if qemu-img can't tell (read with -U: works while running).</summary>
-    public static long? DiskVirtualSize(string name)
+    public static long? DiskVirtualSize(string name) => DiskVirtualSizeOf(VmStore.DiskPath(name));
+
+    /// <summary>The same for any disk file.</summary>
+    public static long? DiskVirtualSizeOf(string path)
     {
         try
         {
-            var (code, output) = Qemu.Capture("qemu-img", ["info", "-U", "--output=json", VmStore.DiskPath(name)]);
+            var (code, output) = Qemu.Capture("qemu-img", ["info", "-U", "--output=json", path]);
             if (code != 0) return null;
             using var doc = System.Text.Json.JsonDocument.Parse(output);
             return doc.RootElement.TryGetProperty("virtual-size", out var v) ? v.GetInt64() : null;
@@ -401,8 +456,6 @@ public static partial class VmOps
             return null;
         }
     }
-
-    // ---- offline disk snapshots (qemu-img) ----
 
     public static IReadOnlyList<Snapshot> Snapshots(string name)
     {
@@ -432,6 +485,7 @@ public static partial class VmOps
     static void SnapshotAction(string name, string flag, string tag)
     {
         RequireStopped(name);
+        RequireNoStandby(name);
         var (code, output) = Qemu.Capture("qemu-img", ["snapshot", flag, tag, VmStore.DiskPath(name)]);
         if (code != 0) throw new VirarthException($"qemu-img snapshot failed:\n{output.Trim()}");
     }

@@ -1,0 +1,18 @@
+Virarth: the VGA's 8-bit DAC flag is set again after a migration. It follows the VBE enable register, which
+is migrated, but the flag itself is not: a guest that used it (vmdisp9x in 256 colours on the std VGA) came back
+from Virarth's standby with its palette read as 6-bit (teal and grey turned black). Apply last.
+
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -2130,6 +2130,11 @@
+ 
+     /* force refresh */
+     s->graphic_mode = -1;
++    /*
++     * Virarth: the 8-bit DAC follows the VBE enable register, which is migrated, but the flag itself is not:
++     * a guest that used it (vmdisp9x in 256 colours) came back with its palette read as 6-bit (Virarth's standby).
++     */
++    s->dac_8bit = (s->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_8BIT_DAC) > 0;
+     vbe_update_vgaregs(s);
+     vga_update_memory_access(s);
+     return 0;

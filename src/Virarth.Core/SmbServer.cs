@@ -7,30 +7,14 @@ using System.Text.RegularExpressions;
 
 namespace Virarth;
 
-/// <summary>
-/// The shared folder: a small SMB server (LANMAN 2.1 dialect, share-level security, no password) that the
-/// guest's own network client mounts as \\VIRARTH\&lt;VM name&gt;, like VMware's shared folders. Guest writes go
-/// straight to the host folder, and host changes show up in the guest.
-///
-/// The guest reaches it through QEMU's ordinary user-network NAT: a connection to the host alias 10.0.2.2
-/// becomes a connection to 127.0.0.1 on the host, port 139 (the NetBIOS session port Win9x always uses).
-/// Win9x looks \\10.0.2.2 up as a NetBIOS name by broadcast, which the NAT doesn't pass on, so the agent
-/// names the host VIRARTH in the guest's LMHOSTS file instead (SHARE command).
-/// Only one process can own that port, so the 'virarthctl start' processes of all running VMs share one
-/// server: whichever gets the port serves every VM's share, and when it exits another takes over. Each
-/// VM's share is published as a file under VIRARTH_HOME\run\shares (name, folder, code page).
-/// (The first version used a guestfwd chardev, which mixes every guest connection into one stream; the NAT
-/// gives each its own host connection.)
-/// Win9x speaks the OEM code page (no Unicode), reported by the agent bridge.
-/// </summary>
+/// <summary>Small SMB server (LANMAN 2.1, share-level, no password) for \\VIRARTH\&lt;VM name&gt;, reached through the NAT
+/// (10.0.2.2:139). One process owns port 139 and serves every VM's share (VIRARTH_HOME\run\shares).</summary>
 public sealed class SmbServer
 {
     public const string HostAddress = "10.0.2.2";
     /// <summary>The NetBIOS name the agent gives the host in the guest's LMHOSTS file.</summary>
     public const string ServerName = "VIRARTH";
-    /// <summary>The name agents 9 and before (Kobox) have in LMHOSTS. Win9x reads LMHOSTS's #PRE names at boot,
-    /// and its nbtstat -R can crash, so a name added while it runs may not resolve: they keep the old one.
-    /// The server answers to any name.</summary>
+    /// <summary>The name agents 9 and before have in LMHOSTS (9x reads #PRE names only at boot). Any name is answered.</summary>
     public const string OldServerName = "KOBOX";
     const int NetBiosPort = 139;
 
@@ -260,8 +244,6 @@ public sealed class SmbServer
             _searches.Clear();
         }
 
-        // ---- framing ----
-
         ushort W(int block, int i) => BinaryPrimitives.ReadUInt16LittleEndian(_req.AsSpan(block + 1 + 2 * i));
         uint D(int block, int i) => W(block, i) | ((uint)W(block, i + 1) << 16);
         int WordCount(int block) => _req[block];
@@ -337,8 +319,6 @@ public sealed class SmbServer
             return [.. _out];
         }
 
-        // ---- commands ----
-
         void Handle(byte cmd, int b, int start, bool andX, List<ushort> w, List<byte> o)
         {
             switch (cmd)
@@ -387,8 +367,7 @@ public sealed class SmbServer
 
         static byte[] Ascii(string s) => Encoding.ASCII.GetBytes(s);
 
-        // Asks for challenge/response passwords and sends a challenge, but checks no response. NT 4.0 SP3 and later
-        // (Windows 2000 too) refuse to send a plain-text password, so with "plain text" they failed with error 1326.
+        // Asks for challenge/response but checks nothing: NT 4.0 SP3 and later refuse plain-text passwords (error 1326).
         void Negotiate(int b, List<ushort> w, List<byte> o)
         {
             var pos = BytesStart(b);
@@ -618,6 +597,7 @@ public sealed class SmbServer
             fs.Position = offset;
             var n = 0;
             while (n < buf.Length && fs.Read(buf, n, buf.Length - n) is var r and > 0) n += r;
+            ActivityStats.Add(ActivityStats.ShareRx, n);
             return n == buf.Length ? buf : buf[..n];
         }
 
@@ -631,6 +611,7 @@ public sealed class SmbServer
             {
                 fs.Position = offset;
                 fs.Write(_req, BytesStart(b) + 3, count);
+                ActivityStats.Add(ActivityStats.ShareTx, count);
             }
             w.Add(count);
         }
@@ -678,6 +659,7 @@ public sealed class SmbServer
             if (dataOffset + count > _req.Length) throw new SmbError(1, 87);
             fs.Position = offset;
             fs.Write(_req, dataOffset, count);
+            ActivityStats.Add(ActivityStats.ShareTx, count);
             if ((W(b, 7) & 1) != 0) fs.Flush(true);    // write-through
             w.AddRange([count, 0xFFFF, 0, 0]);
         }
@@ -698,8 +680,6 @@ public sealed class SmbServer
             }
             catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { return (1L << 30, 1L << 29); }
         }
-
-        // ---- TRANSACTION2 ----
 
         void Trans2(int b, int start, List<ushort> w, List<byte> o)
         {
@@ -991,8 +971,6 @@ public sealed class SmbServer
                     throw new SmbError(1, 124);
             }
         }
-
-        // ---- names, attributes, times ----
 
         IEnumerable<string> Matches(string name, bool files, bool dirs)
         {

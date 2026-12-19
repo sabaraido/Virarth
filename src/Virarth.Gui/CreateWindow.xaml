@@ -1,17 +1,20 @@
 ﻿<Window x:Class="Virarth.Gui.CreateWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Virarth.Gui"
         Title="新しい仮想マシン" Width="820" Height="600" MinWidth="720" MinHeight="540"
         WindowStartupLocation="CenterOwner" Background="{DynamicResource {x:Static SystemColors.WindowBrushKey}}">
     <Window.Resources>
 
-        <!-- A step in the left column: number, title; the current one stands out -->
         <DataTemplate x:Key="StepTemplate">
             <Border x:Name="Box" CornerRadius="6" Padding="10,8" Margin="0,0,0,4">
                 <StackPanel Orientation="Horizontal">
                     <Border x:Name="Dot" Width="24" Height="24" CornerRadius="12" Background="{StaticResource Line}">
-                        <TextBlock x:Name="Num" Text="{Binding Number}" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                   FontWeight="SemiBold" Foreground="{StaticResource Muted}" />
+                        <Grid>
+                            <TextBlock x:Name="Num" Text="{Binding Number}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       FontWeight="SemiBold" Foreground="{StaticResource Muted}" />
+                            <local:Icon x:Name="Check" Kind="Check" Width="14" Height="14" Brush="White" Visibility="Collapsed" />
+                        </Grid>
                     </Border>
                     <TextBlock x:Name="Title" Text="{Binding Title}" Margin="10,0,0,0" VerticalAlignment="Center"
                                Foreground="{StaticResource Muted}" />
@@ -28,13 +31,13 @@
                 <DataTrigger Binding="{Binding State}" Value="Done">
                     <Setter TargetName="Dot" Property="Background" Value="{StaticResource Accent}" />
                     <Setter TargetName="Num" Property="Foreground" Value="White" />
-                    <Setter TargetName="Num" Property="Text" Value="✓" />
+                    <Setter TargetName="Num" Property="Visibility" Value="Collapsed" />
+                    <Setter TargetName="Check" Property="Visibility" Value="Visible" />
                     <Setter TargetName="Title" Property="Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}" />
                 </DataTrigger>
             </DataTemplate.Triggers>
         </DataTemplate>
 
-        <!-- An OS card on the first page -->
         <Style x:Key="OsCard" TargetType="ListBoxItem">
             <Setter Property="Margin" Value="0,0,10,10" />
             <Setter Property="Template">
@@ -59,7 +62,6 @@
             </Setter>
         </Style>
 
-        <!-- A place to put an install image: drop a file on it or pick one -->
         <Style x:Key="DropZone" TargetType="Border">
             <Setter Property="CornerRadius" Value="8" />
             <Setter Property="BorderThickness" Value="1.5" />
@@ -81,7 +83,6 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Steps -->
         <Border Grid.RowSpan="2" Background="#F4F6F9" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
             <StackPanel Margin="14,20,14,14">
                 <TextBlock Text="新しい仮想マシン" FontSize="15" FontWeight="SemiBold" Margin="6,0,0,16" />
@@ -89,10 +90,8 @@
             </StackPanel>
         </Border>
 
-        <!-- Pages: one is visible at a time -->
         <Grid Grid.Column="1" Margin="28,22,28,8">
 
-            <!-- 1. OS -->
             <DockPanel x:Name="PageOs">
                 <StackPanel DockPanel.Dock="Top">
                     <TextBlock Style="{StaticResource PageTitle}" Text="どの Windows を入れますか？" />
@@ -123,7 +122,6 @@
                 </ListBox>
             </DockPanel>
 
-            <!-- 2. Install media -->
             <ScrollViewer x:Name="PageMedia" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
                 <StackPanel>
                     <TextBlock Style="{StaticResource PageTitle}" Text="インストールに使うもの" />
@@ -131,7 +129,7 @@
 
                     <Border x:Name="CdZone" Style="{StaticResource DropZone}" Drop="CdZone_Drop" DragOver="Zone_DragOver" DragLeave="Zone_DragLeave">
                         <DockPanel>
-                            <TextBlock DockPanel.Dock="Left" Text="💿" FontSize="28" Margin="0,0,14,0" VerticalAlignment="Center" />
+                            <local:Icon DockPanel.Dock="Left" Kind="Cd" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center" />
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                 <Button Content="選ぶ…" Padding="12,4" Click="BrowseIso_Click" />
                                 <Button x:Name="CdClear" Content="外す" Padding="10,4" Margin="6,0,0,0" Click="CdClear_Click" />
@@ -145,7 +143,7 @@
 
                     <Border x:Name="FloppyZone" Style="{StaticResource DropZone}" Drop="FloppyZone_Drop" DragOver="Zone_DragOver" DragLeave="Zone_DragLeave">
                         <DockPanel>
-                            <TextBlock DockPanel.Dock="Left" Text="💾" FontSize="28" Margin="0,0,14,0" VerticalAlignment="Center" />
+                            <local:Icon DockPanel.Dock="Left" Kind="Floppy" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center" />
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                 <Button Content="選ぶ…" Padding="12,4" Click="BrowseFloppy_Click" />
                                 <Button x:Name="FloppyClear" Content="外す" Padding="10,4" Margin="6,0,0,0" Click="FloppyClear_Click" />
@@ -165,7 +163,6 @@
                 </StackPanel>
             </ScrollViewer>
 
-            <!-- 3. Hardware -->
             <ScrollViewer x:Name="PageHardware" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
                 <StackPanel>
                     <TextBlock Style="{StaticResource PageTitle}" Text="名前とハードウェア" />
@@ -197,7 +194,6 @@
                 </StackPanel>
             </ScrollViewer>
 
-            <!-- 4. Summary -->
             <ScrollViewer x:Name="PageSummary" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
                 <StackPanel>
                     <TextBlock Style="{StaticResource PageTitle}" Text="これで作ります" />
@@ -227,7 +223,6 @@
             </ScrollViewer>
         </Grid>
 
-        <!-- Navigation -->
         <Border Grid.Column="1" Grid.Row="1" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="28,12">
             <DockPanel>
                 <Button DockPanel.Dock="Left" Content="キャンセル" IsCancel="True" Style="{StaticResource NavButton}" Margin="0" />

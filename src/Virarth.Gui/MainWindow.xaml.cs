@@ -5,12 +5,12 @@ using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace Virarth.Gui;
 
-/// <summary>An entry in the tab strip: the Home page or one VM's page.</summary>
 public sealed class TabEntry : INotifyPropertyChanged
 {
     public TabEntry(FrameworkElement page, VmItem? vm)
@@ -22,7 +22,8 @@ public sealed class TabEntry : INotifyPropertyChanged
 
     public FrameworkElement Page { get; }
     public VmItem? Vm { get; }
-    public string Icon => Vm is null ? "🏠" : Vm.Running ? "🟢" : "⚪";
+    public string Icon => Vm is null ? "Home" : Vm.Running ? "Play" : Vm.InStandby ? "Standby" : "Power";
+    public Brush? IconBrush => Vm is null ? null : Vm.Running ? Brushes.ForestGreen : Vm.InStandby ? Brushes.SteelBlue : Brushes.Gray;
     public string Title => Vm?.Name ?? "ホーム";
     public Visibility CloseVisibility => Vm is null ? Visibility.Collapsed : Visibility.Visible;
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -38,6 +39,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Devices.MediaChanged += Reload;
+        Devices.Status += text => Note(text);
         HomeRelease.Text = GuiText.ReleaseName;
         LibraryRoot.ItemsSource = _vms;
         TabStrip.ItemsSource = _tabs;
@@ -48,32 +51,30 @@ public partial class MainWindow : Window
         _poll.Start();
         Loaded += async (_, _) =>
         {
-            // Opened by 'virarthctl start' from a hidden or minimized console, Windows passes that show state on.
+            // Started from a hidden/minimized console, Windows passes that show state on.
             if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
             await PollStates();
-            // VMs that kept running while the GUI was closed get their tab (and screen) back.
             foreach (var vm in _vms.Where(v => v.Running)) OpenTab(vm, select: false);
         };
-        // While minimized or maximized the window isn't fitted to the screen; catch up when it is restored.
         StateChanged += (_, _) =>
         {
             if (WindowState == WindowState.Normal && CurrentPage is { } page)
                 Dispatcher.BeginInvoke(DispatcherPriority.Background, () => FitWindowTo(page));
         };
         InputBindings.Add(new KeyBinding(new Command(() => New_Click(this, new())), Key.N, ModifierKeys.Control));
+        // Inside the VM's screen ConsoleHost catches this one (FullScreenKey).
+        InputBindings.Add(new KeyBinding(new Command(ToggleFullScreen), Key.Enter, ModifierKeys.Control | ModifierKeys.Alt));
+        _fsTimer.Tick += (_, _) => UpdateFullScreenBar();
         InputBindings.Add(new KeyBinding(new Command(() => Import_Click(this, new())), Key.O, ModifierKeys.Control));
-        InputBindings.Add(new KeyBinding(new Command(() => { if (CurrentVm is { Stopped: true }) Settings_Click(this, new()); }),
+        InputBindings.Add(new KeyBinding(new Command(() => { if (CurrentVm is { Suspending: false }) Settings_Click(this, new()); }),
             Key.D, ModifierKeys.Control));
     }
 
-    /// <summary>The VM the toolbar and the VM menu act on: the open tab's, else the one picked in the library.</summary>
     VmItem? CurrentVm => (TabStrip.SelectedItem as TabEntry)?.Vm ?? Library.SelectedItem as VmItem;
 
     VmItem Need() => CurrentVm ?? throw new VirarthException("仮想マシンを選んでください。");
 
-    // ---- VM list and states ----
 
-    /// <summary>Re-reads every vm.json, updating the existing items so open tabs stay attached.</summary>
     void Reload()
     {
         var configs = VmStore.List().ToList();
@@ -86,7 +87,8 @@ public partial class MainWindow : Window
         UpdateCommands();
     }
 
-    // Each query waits on the VM's control pipe, so ask off the UI thread.
+    readonly HashSet<string> _toldOutdated = [];
+
     async Task PollStates()
     {
         if (_polling) return;
@@ -95,19 +97,21 @@ public partial class MainWindow : Window
         {
             var names = _vms.Select(v => v.Name).ToList();
             var (states, configs) = await Task.Run(() => (names.ToDictionary(n => n, VmOps.State), ConfigsStamp()));
-            // A vm.json changed behind our back (the CLI, e.g. virarthctl cpu): show what it says now.
             if (configs != _configsStamp) { _configsStamp = configs; Reload(); }
             foreach (var vm in _vms)
             {
-                if (!states.TryGetValue(vm.Name, out var s)) continue;
-                // Started elsewhere ('virarthctl start' by hand): show it here too.
+                vm.RefreshStandby();
+                // Saving for standby keeps the control pipe busy.
+                if (vm.Suspending || !states.TryGetValue(vm.Name, out var s)) continue;
                 var started = !vm.Running && s.Running && _polledOnce;
                 vm.State = s;
+                if (s.Agent is { } hello && AgentBridge.Outdated(hello) && _toldOutdated.Add(vm.Name))
+                    Note($"{vm.Name}: ゲストの Virarth Tools が古いです。「Virarth Tools をインストール」で新しいものに入れ替えてください。");
                 vm.RefreshMissing();
                 if (started && _tabs.All(t => t.Vm != vm)) OpenTab(vm);
             }
             _polledOnce = true;
-            // Retry adopting screens that weren't there yet (QEMU opens its window a moment after starting).
+            // QEMU opens its window a moment after starting.
             foreach (var page in Pages.Children.OfType<VmPage>()) page.Sync();
             CloseWhatStopped();
             UpdateCommands();
@@ -116,14 +120,22 @@ public partial class MainWindow : Window
     }
 
     DateTime _configsStamp;
-    bool _polledOnce;   // the first poll only learns what's running; Loaded opens those tabs
+    bool _polledOnce;
 
     static DateTime ConfigsStamp()
     {
         var dir = Path.Combine(VmStore.Home, "vms");
         return Directory.Exists(dir)
-            ? Directory.EnumerateFiles(dir, "vm.json", SearchOption.AllDirectories).Select(File.GetLastWriteTimeUtc).DefaultIfEmpty().Max()
+            ? Directory.EnumerateFiles(dir, "*" + Vrx.Extension, SearchOption.AllDirectories).Select(File.GetLastWriteTimeUtc).DefaultIfEmpty().Max()
             : default;
+    }
+
+    DateTime _noteUntil;
+
+    void Note(string text)
+    {
+        StatusText.Text = text;
+        _noteUntil = DateTime.UtcNow.AddSeconds(6);
     }
 
     void UpdateCommands()
@@ -132,21 +144,34 @@ public partial class MainWindow : Window
         bool any = vm is not null, stopped = vm?.Stopped == true, running = vm?.Running == true;
         TbPowerOn.IsEnabled = MiPowerOn.IsEnabled = MiPowerOnCd.IsEnabled = MiPowerOnFloppy.IsEnabled = stopped;
         TbShutdown.IsEnabled = MiShutdown.IsEnabled = vm?.AgentConnected == true;
-        TbKill.IsEnabled = MiKill.IsEnabled = running;
-        // qemu-img can't work on a disk QEMU has open.
-        TbSnapshot.IsEnabled = TbSnapshots.IsEnabled = MiSnapshot.IsEnabled = MiSnapshots.IsEnabled = stopped;
-        TbSettings.IsEnabled = MiSettings.IsEnabled = stopped;
+        TbKill.IsEnabled = MiKill.IsEnabled = running && vm?.Suspending != true;
+        var noStandby = vm?.StandbyBlocker;
+        TbStandby.IsEnabled = MiStandby.IsEnabled = running && vm?.Suspending != true && noStandby is null;
+        TbStandby.ToolTip = noStandby ?? "スタンバイ（いまの状態を保存して止め、次のパワーオンで続きから再開する）";
+        MiStandby.Header = noStandby is null ? "スタンバイ(_B)" : "スタンバイ(_B)（3D パススルーでは使えません）";
+        MiStandby.ToolTip = noStandby;
+        MiDiscardStandby.IsEnabled = stopped && vm?.InStandby == true;
+        // qemu-img can't open a disk QEMU has open; a standby disk must stay as saved.
+        TbSnapshot.IsEnabled = TbSnapshots.IsEnabled = MiSnapshot.IsEnabled = MiSnapshots.IsEnabled = stopped && vm?.InStandby != true;
+        TbSettings.IsEnabled = MiSettings.IsEnabled = vm is not null && vm.Suspending != true;
         TbTools.IsEnabled = MiTools.IsEnabled = any;
-        TbCd.IsEnabled = TbFloppy.IsEnabled = MiCd.IsEnabled = MiEject.IsEnabled = MiFloppy.IsEnabled = MiEjectFloppy.IsEnabled = any;
+        MiCd.IsEnabled = MiEject.IsEnabled = MiFloppy.IsEnabled = MiEjectFloppy.IsEnabled = any;
         MiShare.IsEnabled = MiUnshare.IsEnabled = any;
 
         var page = (TabStrip.SelectedItem as TabEntry)?.Page as VmPage;
         TbCtrlAltDel.IsEnabled = MiCtrlAltDel.IsEnabled = page?.ShowingConsole == true;
-        StatusText.Text = vm is null ? $"{_vms.Count} 台の仮想マシン" : $"{vm.Name}: {vm.StateText}" + (page?.PointerMode switch
+        TbFullScreen.IsEnabled = MiFullScreen.IsEnabled = page?.ShowingConsole == true;
+        Devices.Show(vm, page);
+        if (_fullScreen && page?.ShowingConsole != true) Dispatcher.BeginInvoke(ExitFullScreen);
+        if (DateTime.UtcNow < _noteUntil) { }   // a note stays a few seconds
+        else StatusText.Text = vm is null ? $"{_vms.Count} 台の仮想マシン" : $"{vm.Name}: {vm.StateText}" + (page?.PointerMode switch
         {
             PointerMode.Absolute => " — マウス統合が有効です。キーボードは画面をクリックすると VM に送られます。",
-            PointerMode.Released => " — 画面をクリックするとマウスとキーボードが VM に送られます（Virarth Tools を入れるとクリック不要になります）。",
-            PointerMode.Captured => " — マウスは VM の中です。Ctrl+Alt で放します。",
+            PointerMode.Released or PointerMode.Captured when page?.MouseIntegration == false =>
+                " — マウス統合がオフです（設定でオンにできます）。" + (page.PointerMode == PointerMode.Captured
+                    ? "マウスは VM の中です。Ctrl+Alt で放します。" : "画面をクリックするとマウスとキーボードが VM に送られます。"),
+            PointerMode.Released => " — マウス統合がゲスト OS で有効ではありません。画面をクリックするとマウスとキーボードが VM に送られます。",
+            PointerMode.Captured => " — マウス統合がゲスト OS で有効ではありません。マウスは VM の中です。Ctrl+Alt で放します。",
             PointerMode.None when page?.ShowingConsole == true => " — VM に接続しています…",
             _ => "",
         });
@@ -156,7 +181,6 @@ public partial class MainWindow : Window
 
     void VmMenu_SubmenuOpened(object sender, RoutedEventArgs e) => UpdateCommands();
 
-    // ---- library and tabs ----
 
     void Library_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
@@ -169,7 +193,6 @@ public partial class MainWindow : Window
         if (Library.SelectedItem is VmItem vm) OpenTab(vm);
     }
 
-    // ---- library's right-click menu (acts on the item clicked, which needn't be the selected one) ----
 
     static VmItem? Clicked(object sender) => (sender as FrameworkElement)?.DataContext as VmItem;
 
@@ -185,16 +208,15 @@ public partial class MainWindow : Window
 
     void LibSettings_Click(object sender, RoutedEventArgs e)
     {
-        if (Clicked(sender) is { Stopped: true } vm) EditSettings(vm);
+        if (Clicked(sender) is { Suspending: false } vm) EditSettings(vm);
     }
 
-    /// <summary>Saves the VM's settings to a file that "新しい仮想マシン" → "設定ファイルから読み込む" takes (no disk).</summary>
     void LibExport_Click(object sender, RoutedEventArgs e)
     {
         if (Clicked(sender) is not { } vm) return;
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
-            Title = "設定を書き出す", FileName = vm.Name + ".json", Filter = "Virarth の仮想マシン設定 (*.json)|*.json",
+            Title = "設定を書き出す", FileName = vm.Name + Vrx.Extension, Filter = "Virarth の仮想マシン設定 (*.vrx)|*.vrx",
         };
         if (dlg.ShowDialog(this) != true) return;
         try { VmOps.ExportConfig(vm.Name, dlg.FileName); }
@@ -204,14 +226,12 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>Deletes a stopped VM: its whole folder (disk, settings, snapshots, logs) goes to the Recycle Bin.</summary>
     void LibDelete_Click(object sender, RoutedEventArgs e)
     {
         if (Clicked(sender) is not { } vm) return;
         if (!vm.Stopped || VmOps.State(vm.Name).Running)
         {
-            MessageBox.Show(this, $"「{vm.Name}」は動いています。止めてから削除してください。", "Virarth",
-                MessageBoxButton.OK, MessageBoxImage.Information);
+            Note($"{vm.Name}: 動いているので削除できません。止めてから削除してください。");
             return;
         }
         var dir = VmStore.VmDir(vm.Name);
@@ -237,7 +257,7 @@ public partial class MainWindow : Window
         }
         finally { Cursor = null; }
         Reload();
-        StatusText.Text = Directory.Exists(dir) ? $"{vm.Name}: 削除しませんでした。" : $"{vm.Name} をごみ箱に移しました。";
+        Note(Directory.Exists(dir) ? $"{vm.Name}: 削除しませんでした。" : $"{vm.Name} をごみ箱に移しました。");
     }
 
     void OpenTab(VmItem vm, bool select = true)
@@ -247,17 +267,17 @@ public partial class MainWindow : Window
         {
             var page = new VmPage(vm, this) { Visibility = Visibility.Hidden };
             page.PointerModeChanged += (_, _) => UpdateCommands();
-            // The window follows the guest's resolution (when that tab is in front).
+            page.FullScreenKey += (_, _) => { if (CurrentPage == page) ToggleFullScreen(); };
             page.GuestSizeChanged += (_, _) =>
             {
                 if (CurrentPage == page) FitWindowTo(page);
+                RestoreWhenGameEnds(page);
             };
             Pages.Children.Add(page);
             tab = new TabEntry(page, vm);
             _tabs.Add(tab);
         }
-        // Deferred: selecting from inside the library's SelectedItemChanged (or right after adding the
-        // tab) doesn't stick.
+        // Deferred: selecting inside SelectedItemChanged doesn't stick.
         if (select) Dispatcher.BeginInvoke(DispatcherPriority.Background, () => TabStrip.SelectedItem = tab);
     }
 
@@ -272,7 +292,7 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
             {
                 page.FocusConsole();
-                if (CurrentPage == page) FitWindowTo(page);   // the screen already showing when the tab comes up
+                if (CurrentPage == page) FitWindowTo(page);
             });
         }
         UpdateCommands();
@@ -281,7 +301,6 @@ public partial class MainWindow : Window
     void CloseTab_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not TabEntry { Vm: not null } tab) return;
-        // A VM with a screen lives in its tab, like in VMware: closing the tab stops it.
         if (HasScreen(tab.Vm))
         {
             if (StopVms([tab.Vm], "このタブを閉じる")) _closeWhenStopped.Add(tab.Vm);
@@ -302,9 +321,7 @@ public partial class MainWindow : Window
         if (wasSelected) TabStrip.SelectedIndex = _tabs.Count - 1;
     }
 
-    // ---- closing: VMs with a screen stop with the GUI ----
-    // Their QEMU window can't go back to the desktop: a QEMU SDL window of its own freezes when the guest
-    // agent switches the mouse mode. Headless VMs ('virarthctl start --display none') have none and keep running.
+    // A detached QEMU SDL window freezes when the agent switches mouse mode, so VMs with a screen stop with the GUI.
 
     readonly HashSet<VmItem> _closeWhenStopped = [];
     bool _closeWindowWhenStopped;
@@ -313,7 +330,6 @@ public partial class MainWindow : Window
         vm.Starting || (vm.Running && (Native.FindQemuWindow(vm.Name) != IntPtr.Zero
                                        || Pages.Children.OfType<VmPage>().Any(p => p.Vm == vm && p.ShowingConsole)));
 
-    /// <summary>Asks how to stop the VMs and starts doing it; false if the user cancelled.</summary>
     bool StopVms(IReadOnlyList<VmItem> vms, string what)
     {
         var names = string.Join("、", vms.Select(v => v.Name));
@@ -338,7 +354,6 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>After each poll: closes the tabs (or the window) whose VMs were being stopped for that.</summary>
     void CloseWhatStopped()
     {
         foreach (var tab in _tabs.Where(t => t.Vm is { Running: false, Starting: false } && _closeWhenStopped.Contains(t.Vm)).ToList())
@@ -357,7 +372,6 @@ public partial class MainWindow : Window
             e.Cancel = true;
             if (_closeWindowWhenStopped)
             {
-                // Closed again while waiting: offer to stop now.
                 if (MessageBox.Show(this, "仮想マシンが止まるのを待っています。今すぐパワーオフして閉じますか？",
                         "Virarth", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK)
                     foreach (var vm in running) VmOps.Kill(vm.Name);
@@ -365,26 +379,34 @@ public partial class MainWindow : Window
             else _closeWindowWhenStopped = StopVms(running, "Virarth を閉じる");
             return;
         }
-        // Headless VMs keep running; nothing of theirs is adopted, but let go of anything that is.
         foreach (var page in Pages.Children.OfType<VmPage>()) page.ReleaseConsole();
     }
 
-    // ---- power ----
 
     /// <param name="boot">"disk", or "cd" / "floppy" to boot from install media.</param>
     public async void StartVm(VmItem vm, string boot = "disk")
     {
         OpenTab(vm);
+        // Standby resumes; booting another way throws the saved state away.
+        var noResume = false;
+        if (vm.InStandby && Standby.Load(vm.Name) is { } saved && saved.Boot != boot)
+        {
+            if (MessageBox.Show(this,
+                    $"「{vm.Name}」はスタンバイ中です。{(boot == "cd" ? "CD" : boot == "floppy" ? "フロッピー" : "ハードディスク")}から起動すると、保存した状態を捨てて Windows を最初から起動します。"
+                    + "保存していない作業は失われ、電源を切ったのと同じ扱いになります（ScanDisk が走ることがあります）。\n\n捨てて起動しますか？\n"
+                    + "（続きから再開するには「パワーオン」を使ってください）",
+                    "Virarth", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+                return;
+            noResume = true;
+        }
         if (!CanStart(vm, boot)) return;
         vm.Starting = true;
         UpdateCommands();
-        // QEMU creates its window straight inside the tab, so it never shows on the desktop first. A tab opened
-        // just now gets its container window once WPF has loaded it.
         var page = _tabs.FirstOrDefault(t => t.Vm == vm)?.Page as VmPage;
         if (page is not null && page.ConsoleContainer == IntPtr.Zero)
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Loaded);
         Process process;
-        try { process = VmRunner.Start(vm.Name, boot, page?.ConsoleContainer ?? IntPtr.Zero); }
+        try { process = VmRunner.Start(vm.Name, boot, page?.ConsoleContainer ?? IntPtr.Zero, noResume); }
         catch (VirarthException ex)
         {
             vm.Starting = false;
@@ -392,7 +414,6 @@ public partial class MainWindow : Window
             MessageBox.Show(this, ex.Message, "Virarth", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        // If virarthctl exits before the VM shows up, the log says why (QEMU missing, disk locked, ...).
         _ = Task.Run(async () =>
         {
             for (var i = 0; i < 60 && !process.HasExited; i++)
@@ -411,11 +432,7 @@ public partial class MainWindow : Window
         });
     }
 
-    /// <summary>
-    /// Checks the files the start needs before anything runs. A missing disk, or the CD / floppy to boot from,
-    /// stops it (it would only reach the BIOS's "no bootable device", and the VM then counted as running);
-    /// a missing CD or floppy otherwise is asked about (the drive starts empty).
-    /// </summary>
+    /// <summary>A missing disk or boot media stops the start; a missing CD/floppy otherwise just starts empty.</summary>
     bool CanStart(VmItem vm, string boot)
     {
         var config = VmStore.Load(vm.Name);
@@ -439,10 +456,9 @@ public partial class MainWindow : Window
             return false;
         }
         var empty = missing.Where(m => m.Kind is "cd" or "floppy").ToList();
-        if (empty.Count == 0) return true;
-        var list = string.Join("\n", empty.Select(m => $"{(m.Kind == "cd" ? "CD" : "フロッピー")}：{m.Path}"));
-        return MessageBox.Show(this, $"次のファイルが見当たりません。\n\n{list}\n\nそのドライブを空にして起動しますか？",
-                   "Virarth", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK;
+        if (empty.Count > 0)
+            Note($"{vm.Name}: 見当たらないので空のドライブで起動します：" + string.Join("、", empty.Select(m => Path.GetFileName(m.Path))));
+        return true;
     }
 
     void CtrlAltDel_Click(object sender, RoutedEventArgs e)
@@ -462,23 +478,61 @@ public partial class MainWindow : Window
     {
         var vm = Need();
         if (!VmOps.Shutdown(vm.Name))
-            MessageBox.Show(this, "Virarth Tools が応答しませんでした。" + (vm.Config.Preset == "win31"
-                    ? "\n\nMS-DOS では、プロンプト（C:\\>）で待っているときか、Windows 3.1 が動いているときに終了できます。" +
-                      "ほかのソフトを動かしている間は、そのソフトを終わらせてからにしてください。"
-                    : ""),
-                "Virarth", MessageBoxButton.OK, MessageBoxImage.Information);
+            Note($"{vm.Name}: Virarth Tools が応答しないので、シャットダウンできませんでした。" + (vm.Config.Preset == "win31"
+                ? "DOS のソフトを終わらせて、プロンプト（C:\\>）か Windows 3.1 に戻ってからにしてください。"
+                : "ゲストの中で Windows を終了してください。"));
+    }
+
+    async void Standby_Click(object sender, RoutedEventArgs e)
+    {
+        var vm = Need();
+        if (!vm.Running || vm.Suspending) return;
+        if (vm.StandbyBlocker is { } blocked)
+        {
+            Note($"{vm.Name}: スタンバイにできません。{blocked}");
+            return;
+        }
+        vm.Suspending = true;
+        UpdateCommands();
+        string? error = null;
+        try { await Task.Run(() => VmOps.Standby(vm.Name)); }
+        catch (VirarthException ex) { error = ex.Message; }
+        finally { vm.Suspending = false; }
+        await PollStates();
+        if (error is not null)
+            MessageBox.Show(this, $"「{vm.Name}」をスタンバイにできませんでした。仮想マシンはそのまま動いています。\n\n{error}",
+                "スタンバイ", MessageBoxButton.OK, MessageBoxImage.Warning);
+        else Note($"{vm.Name}: スタンバイにしました。パワーオンすると続きから再開します。");
+    }
+
+    void DiscardStandby_Click(object sender, RoutedEventArgs e)
+    {
+        var vm = Need();
+        if (!vm.Stopped || !vm.InStandby) return;
+        if (MessageBox.Show(this,
+                $"「{vm.Name}」のスタンバイの状態を捨てますか？\n\n次のパワーオンでは、Windows が最初から起動します。保存していない作業は失われ、"
+                + "電源を切ったのと同じ扱いになります（ScanDisk が走ることがあります）。元には戻せません。",
+                "スタンバイの状態を破棄", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+            return;
+        Standby.Discard(vm.Name);
+        vm.RefreshStandby();
+        UpdateCommands();
+        Note($"{vm.Name}: スタンバイの状態を捨てました。");
     }
 
     void Kill_Click(object sender, RoutedEventArgs e)
     {
         var vm = Need();
-        if (MessageBox.Show(this,
-                $"「{vm.Name}」をパワーオフしますか？\n電源コードを抜くのと同じで、保存していない内容は失われ、次の起動で ScanDisk が走ります。",
-                "Virarth", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK)
-            VmOps.Kill(vm.Name);
+        if (GuiPrefs.ConfirmPowerOff)
+        {
+            var (ok, dontAsk) = ConfirmDialog.Show(this,
+                $"「{vm.Name}」をパワーオフしますか？\n電源コードを抜くのと同じで、保存していない内容は失われ、次の起動で ScanDisk が走ります。", "パワーオフ");
+            if (!ok) return;
+            if (dontAsk) GuiPrefs.ConfirmPowerOff = false;
+        }
+        VmOps.Kill(vm.Name);
     }
 
-    // ---- configuration ----
 
     void New_Click(object sender, RoutedEventArgs e)
     {
@@ -489,48 +543,50 @@ public partial class MainWindow : Window
         OpenTab(vm);
         if (dlg.OpenSettings)
         {
-            EditSettings(vm);   // the usual settings window; it saves and reloads the library
+            EditSettings(vm);
             vm = _vms.First(v => v.Name == dlg.Created!.Name);
         }
         if (dlg.StartNow) StartVm(vm, dlg.Boot);
     }
 
-    /// <summary>
-    /// Adds a VM from a settings file: a vm.json in a VM folder (from another PC, a backup...) or one written by
-    /// "設定を書き出す". The disk beside it is copied in, so Windows comes along installed; with no disk beside it,
-    /// an empty one is made. Nothing is asked: the VM keeps the file's settings and, when it is free, its name.
-    /// </summary>
-    async void Import_Click(object sender, RoutedEventArgs e)
+    void Import_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
-            Title = "仮想マシンを読み込む", Filter = "Virarth の仮想マシン設定 (vm.json, *.json)|*.json|すべてのファイル|*.*",
+            Title = "仮想マシンを読み込む", Filter = "Virarth の仮想マシン設定 (*.vrx;*.json)|*.vrx;*.json|すべてのファイル|*.*",
         };
         if (dlg.ShowDialog(this) != true) return;
+        OpenConfigFile(dlg.FileName);
+    }
+
+    /// <summary>A .vrx opened (double-click, import): the VM it belongs to, else a new VM from it with a copy of the disk
+    /// beside it (or an empty one).</summary>
+    public async void OpenConfigFile(string path)
+    {
+        path = Path.GetFullPath(path);
+        var own = _vms.FirstOrDefault(v => new[] { VmStore.ConfigPath(v.Name), Path.Combine(VmStore.VmDir(v.Name), "vm.json") }
+            .Any(p => string.Equals(path, p, StringComparison.OrdinalIgnoreCase)));
+        if (own is not null) { OpenTab(own); return; }
         VmConfig settings;
-        try { settings = VmOps.ReadConfig(dlg.FileName); }
+        try { settings = VmOps.ReadConfig(path); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or VirarthException)
         {
             MessageBox.Show(this, ex is VirarthException
-                    ? "Virarth の仮想マシン設定ファイルではありません。仮想マシンのフォルダにある vm.json か、「設定を書き出す」で作ったファイルを選んでください。"
+                    ? "Virarth の仮想マシン設定ファイルではありません。仮想マシンのフォルダにある .vrx か、「設定を書き出す」で作ったファイルを選んでください。"
                     : ex.Message, "仮想マシンを読み込む", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        // Already one of ours: just show it.
-        var own = _vms.FirstOrDefault(v => string.Equals(Path.GetFullPath(dlg.FileName),
-            Path.Combine(VmStore.VmDir(v.Name), "vm.json"), StringComparison.OrdinalIgnoreCase));
-        if (own is not null) { OpenTab(own); return; }
 
         var baseName = settings.Name.Trim() is { Length: > 0 } n && n.Length <= 36 && n.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 && !n.EndsWith('.')
             ? n : settings.Preset;
         var name = baseName;
         for (var i = 2; VmStore.Exists(name); i++) name = $"{baseName}-{i}";
-        var disk = VmOps.DiskBeside(dlg.FileName);
+        var disk = VmOps.DiskBeside(path);
         var size = Presets.Find(settings.Preset)!.DiskSize;
 
         Cursor = Cursors.Wait;
         IsEnabled = false;
-        try { await Task.Run(() => VmOps.Import(settings, name, disk, size)); }   // copying the disk can take a while
+        try { await Task.Run(() => VmOps.Import(settings, name, disk, size)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or VirarthException)
         {
             MessageBox.Show(this, ex.Message, "仮想マシンを読み込めませんでした", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -539,34 +595,39 @@ public partial class MainWindow : Window
         finally { Cursor = null; IsEnabled = true; }
         Reload();
         OpenTab(_vms.First(v => v.Name == name));
-        if (disk is null)
-            MessageBox.Show(this, $"設定を「{name}」として読み込みました。ハードディスクはなかったので、空のディスクを作りました。",
-                "仮想マシンを読み込む", MessageBoxButton.OK, MessageBoxImage.Information);
+        // GUI policy: dialogs only for data loss or instability.
+        Note(disk is null ? $"設定を「{name}」として読み込みました（ハードディスクはなかったので、空のディスクを作りました）。"
+                                       : $"「{name}」を読み込みました。");
     }
 
     public void EditSettings(VmItem vm)
     {
-        var dlg = new SettingsWindow(VmStore.Load(vm.Name)) { Owner = this };
+        var before = VmStore.Load(vm.Name);
+        var dlg = new SettingsWindow(VmStore.Load(vm.Name), vm.Running) { Owner = this };
         var cd = dlg.Vm.Cd;
         var floppy = dlg.Vm.Floppy;
         var share = dlg.Vm.Share;
         if (dlg.ShowDialog() != true) return;
-        if (vm.Running && dlg.Vm.Share != share)
+        // In standby a hardware change discards the saved state (CD/floppy images don't count).
+        if (vm.InStandby && Standby.Load(vm.Name) is { } saved)
         {
-            dlg.Vm.Share = share;
-            MessageBox.Show(this, "共有フォルダは、VM を止めてから変えてください（ほかの設定は保存しました）。",
-                "共有フォルダ", MessageBoxButton.OK, MessageBoxImage.Information);
+            var o = new Qemu.StartOptions(null, null, saved.Boot, null, AgentPort: 1, RpcPort: 1);
+            if (Standby.Signature(before, o) != Standby.Signature(dlg.Vm, o) && MessageBox.Show(this,
+                    $"「{vm.Name}」はスタンバイ中です。この変更をすると、保存した状態は次のパワーオンで捨てられ、Windows が最初から起動します。"
+                    + "保存していない作業は失われ、電源を切ったのと同じ扱いになります（ScanDisk が走ることがあります）。\n\n変更を保存しますか？",
+                    "Virarth", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+                return;
         }
+        var shareKept = vm.Running && dlg.Vm.Share != share;
+        if (shareKept) dlg.Vm.Share = share;
         VmStore.Save(dlg.Vm);
-        // The CD and the floppy are the settings a running VM takes at once.
         if (dlg.Vm.Cd != cd) VmOps.SetCd(vm.Name, dlg.Vm.Cd);
         if (dlg.Vm.Floppy != floppy) VmOps.SetFloppy(vm.Name, dlg.Vm.Floppy);
         var restart = false;
         foreach (var (option, on) in dlg.ToolsChanges) restart |= VmOps.SetToolsOption(vm.Name, option, on);
-        if (restart)
-            MessageBox.Show(this, "マウス統合は、ゲストの Windows を再起動すると切れます。", "Virarth Tools",
-                MessageBoxButton.OK, MessageBoxImage.Information);
         Reload();
+        if (shareKept) Note($"{vm.Name}: 共有フォルダは VM を止めてから変えてください（ほかの設定は保存しました）。");
+        else if (restart) Note($"{vm.Name}: マウス統合は、ゲストの Windows を再起動すると切れます。");
     }
 
     void Settings_Click(object sender, RoutedEventArgs e) => EditSettings(Need());
@@ -578,7 +639,7 @@ public partial class MainWindow : Window
         Cursor = Cursors.Wait;
         try { VmOps.SaveSnapshot(vm.Name, tag); }
         finally { Cursor = null; }
-        StatusText.Text = $"{vm.Name}: スナップショット「{tag}」を撮りました。";
+        Note($"{vm.Name}: スナップショット「{tag}」を撮りました。");
     }
 
     void Snapshots_Click(object sender, RoutedEventArgs e) =>
@@ -586,10 +647,24 @@ public partial class MainWindow : Window
 
     void Tools_Click(object sender, RoutedEventArgs e) => InstallTools(Need());
 
-    /// <summary>Puts the Tools CD (or the Windows 3.1 floppy) in and says what to do next.</summary>
-    public void InstallTools(VmItem vm)
+    bool _toolsBusy;
+
+    public async void InstallTools(VmItem vm)
     {
-        var r = VmOps.InsertTools(vm.Name);
+        if (_toolsBusy) return;
+        _toolsBusy = true;
+        ToolsResult r;
+        try
+        {
+            Note($"{vm.Name}: Virarth Tools を用意しています…");
+            r = await Task.Run(() => VmOps.InsertTools(vm.Name));
+        }
+        catch (VirarthException ex)
+        {
+            MessageBox.Show(this, ex.Message, "Virarth Tools", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        finally { _toolsBusy = false; }
         Reload();
         string text;
         if (r.Floppy)
@@ -604,7 +679,11 @@ public partial class MainWindow : Window
                     + "なければ INSTALL が「Windows のディスク 4 を A: に入れて」のように聞いてきます。"
                     + "そのときは「フロッピーにイメージを入れる」でそのディスクに入れ替えて、Enter を押してください。";
         }
-        else text = (r.Now ? "CD を入れました。" : "起動したら、") + "ゲストで CD ドライブを開いてインストールしてください。";
+        else
+        {
+            Note($"{vm.Name}: Tools の CD を入れました。" + (r.Now ? "インストーラーが開かなければ、ゲストで CD ドライブを開いてください。" : "起動したら、ゲストで CD ドライブを開いてください。"));
+            return;
+        }
         MessageBox.Show(this, text, "Virarth Tools", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
@@ -613,18 +692,18 @@ public partial class MainWindow : Window
         var vm = Need();
         var dlg = new OpenFileDialog
         {
-            Filter = "CD イメージ (*.iso)|*.iso|すべてのファイル|*.*", Title = "CD に入れる ISO",
-            InitialDirectory = Path.GetDirectoryName(vm.Config.Cd) ?? "",
+            Filter = "CD イメージ (*.iso;*.cue;*.bin)|*.iso;*.cue;*.bin|すべてのファイル|*.*", Title = "CD に入れる ISO",
+            InitialDirectory = vm.Config.ImageFolder(true),
         };
         if (dlg.ShowDialog(this) != true) return;
-        if (VmOps.SetCd(vm.Name, dlg.FileName)) StatusText.Text = $"{vm.Name}: CD を入れ替えました。";
+        if (VmOps.SetCd(vm.Name, dlg.FileName)) Note($"{vm.Name}: CD を入れ替えました。");
         Reload();
     }
 
     void EjectCd_Click(object sender, RoutedEventArgs e)
     {
         var vm = Need();
-        if (VmOps.SetCd(vm.Name, null)) StatusText.Text = $"{vm.Name}: CD を取り出しました。";
+        if (VmOps.SetCd(vm.Name, null)) Note($"{vm.Name}: CD を取り出しました。");
         Reload();
     }
 
@@ -635,19 +714,18 @@ public partial class MainWindow : Window
         {
             Filter = "フロッピー イメージ (*.img;*.ima;*.vfd;*.flp)|*.img;*.ima;*.vfd;*.flp|すべてのファイル|*.*",
             Title = "フロッピーに入れるイメージ",
-            // Install disks come as a set in one folder: the next one is a click away.
-            InitialDirectory = Path.GetDirectoryName(vm.Config.Floppy) ?? "",
+            InitialDirectory = vm.Config.ImageFolder(false),
             FileName = Path.GetFileName(vm.Config.Floppy) ?? "",
         };
         if (dlg.ShowDialog(this) != true) return;
-        if (VmOps.SetFloppy(vm.Name, dlg.FileName)) StatusText.Text = $"{vm.Name}: フロッピーを {Path.GetFileName(dlg.FileName)} に入れ替えました。";
+        if (VmOps.SetFloppy(vm.Name, dlg.FileName)) Note($"{vm.Name}: フロッピーを {Path.GetFileName(dlg.FileName)} に入れ替えました。");
         Reload();
     }
 
     void EjectFloppy_Click(object sender, RoutedEventArgs e)
     {
         var vm = Need();
-        if (VmOps.SetFloppy(vm.Name, null)) StatusText.Text = $"{vm.Name}: フロッピーを取り出しました。";
+        if (VmOps.SetFloppy(vm.Name, null)) Note($"{vm.Name}: フロッピーを取り出しました。");
         Reload();
     }
 
@@ -660,13 +738,10 @@ public partial class MainWindow : Window
         config.Share = dlg.FolderName;
         VmStore.Save(config);
         Reload();
-        MessageBox.Show(this,
-            "次に起動したときから、ゲストからネットワークドライブとして読み書きできます。"
-            + "Virarth Tools が入っていれば、空いている最後のドライブ文字（Z: など）に自動でつながります。",
-            "共有フォルダ", MessageBoxButton.OK, MessageBoxImage.Information);
+        Note($"{vm.Name}: 次に起動したときから、ゲストのネットワークドライブ（Virarth Tools があれば Z: など）になります。");
     }
 
-    // The shared folder is served for the life of the VM, so like VMware it only changes while stopped.
+    // The share is served for the VM's life, so it only changes while stopped.
     VmItem NeedStopped()
     {
         var vm = Need();
@@ -682,7 +757,6 @@ public partial class MainWindow : Window
         Reload();
     }
 
-    // ---- misc ----
 
     void OpenHome_Click(object sender, RoutedEventArgs e)
     {
@@ -692,25 +766,220 @@ public partial class MainWindow : Window
 
     void Exit_Click(object sender, RoutedEventArgs e) => Close();
 
-    // ---- screen (View menu) ----
 
     VmPage? CurrentPage => (TabStrip.SelectedItem as TabEntry)?.Page as VmPage;
 
-    void ViewMenu_SubmenuOpened(object sender, RoutedEventArgs e) =>
-        MiFitWindow.IsEnabled = CurrentPage?.ShowingConsole == true && WindowState == WindowState.Normal;
+    void ViewMenu_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        MiFitWindow.IsEnabled = CurrentPage?.ShowingConsole == true && WindowState == WindowState.Normal && !_fullScreen;
+        MiFullScreen.IsEnabled = CurrentPage?.ShowingConsole == true;
+        MiFullScreen.IsChecked = _fullScreen;
+        MiFullScreenScale.IsChecked = GuiPrefs.FullScreenScale;
+        MiConfirmPowerOff.IsChecked = GuiPrefs.ConfirmPowerOff;
+        MiFullScreenRes.IsChecked = GuiPrefs.FullScreenResolution;
+    }
+
+    void FullScreenRes_Click(object sender, RoutedEventArgs e) => GuiPrefs.FullScreenResolution = MiFullScreenRes.IsChecked;
+
+    void ConfirmPowerOff_Click(object sender, RoutedEventArgs e) => GuiPrefs.ConfirmPowerOff = MiConfirmPowerOff.IsChecked;
+
+    void FullScreenScale_Click(object sender, RoutedEventArgs e) => SetFullScreenScale(MiFullScreenScale.IsChecked);
+
+    void FullScreenScaleButton_Click(object sender, RoutedEventArgs e) => SetFullScreenScale(FullScreenScaleButton.IsChecked == true);
+
+    void SetFullScreenScale(bool on)
+    {
+        GuiPrefs.FullScreenScale = on;
+        FullScreenScaleButton.IsChecked = on;
+        if (!_fullScreen) return;
+        foreach (var p in Pages.Children.OfType<VmPage>()) p.Stretch = on;
+        CurrentPage?.FocusConsole();
+    }
+
+
+    bool _fullScreen;
+    WindowState _fsState;
+    Rect _fsBounds;
+    GridLength _fsLibraryWidth;
+    double _fsLibraryMin;
+    Thickness _fsPagesMargin;
+    System.Windows.Media.Brush? _fsBackground;
+    DateTime _fsBarUntil;
+    readonly DispatcherTimer _fsTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
+
+    void FullScreen_Click(object sender, RoutedEventArgs e) => ToggleFullScreen();
+
+    void FullScreenCad_Click(object sender, RoutedEventArgs e)
+    {
+        CurrentPage?.SendCtrlAltDel();
+        CurrentPage?.FocusConsole();
+    }
+
+    void ToggleFullScreen()
+    {
+        if (_fullScreen) ExitFullScreen(); else EnterFullScreen();
+    }
+
+    void EnterFullScreen()
+    {
+        if (_fullScreen || CurrentPage is not { ShowingConsole: true } page) return;
+        _fullScreen = true;
+        _fsState = WindowState;
+        _fsBounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+        foreach (var e in new UIElement[] { MainMenu, MainToolBar, StatusBar, LibraryPane, LibrarySplitter, TabStrip })
+            e.Visibility = Visibility.Collapsed;
+        _fsLibraryWidth = LibraryColumn.Width;
+        _fsLibraryMin = LibraryColumn.MinWidth;
+        LibraryColumn.MinWidth = 0;
+        LibraryColumn.Width = SplitterColumn.Width = new GridLength(0);
+        _fsPagesMargin = Pages.Margin;
+        Pages.Margin = new Thickness(0);
+        _fsBackground = Background;
+        Background = System.Windows.Media.Brushes.Black;
+        // Maximizing a frameless window covers the taskbar too; go Normal first or it keeps the old work area.
+        WindowState = WindowState.Normal;
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.NoResize;
+        WindowState = WindowState.Maximized;
+        FullScreenTitle.Text = page.Vm.Name;
+        _fsBarUntil = DateTime.Now.AddSeconds(3);
+        _fsTimer.Start();
+        page.Stretch = GuiPrefs.FullScreenScale;
+        FullScreenScaleButton.IsChecked = GuiPrefs.FullScreenScale;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            page.Relayout();
+            page.FocusConsole();
+            FitGuestToMonitor(page);
+        });
+    }
+
+    // Full screen asks the agent for the largest fitting mode; the old one comes back only while the guest still
+    // has that mode (a full-screen game breaks when the resolution changes under it).
+    VmPage? _fsResPage, _restorePage;
+    (int W, int H) _fsGuestBefore, _fsFitted, _restoreTo;
+
+    void FitGuestToMonitor(VmPage page)
+    {
+        _fsResPage = null;
+        if (_restorePage == page) { _fsGuestBefore = _restoreTo; _restorePage = null; }
+        else _fsGuestBefore = default;
+        if (!_fullScreen || !GuiPrefs.FullScreenResolution || page.Vm.State.Agent is not { } hello || !hello.Split(' ').Contains("res")) return;
+        var (aw, ah) = page.AreaSize;
+        var before = _fsGuestBefore.W > 0 ? _fsGuestBefore : page.GuestSize;
+        if (aw <= 0 || ah <= 0 || before.W <= 0 || (before.W, before.H) == (aw, ah)) return;
+        _fsResPage = page;
+        _fsGuestBefore = before;
+        _fsFitted = default;
+        var name = page.Vm.Name;
+        Task.Run(() =>
+        {
+            var reply = AgentBridge.TryRequest(name, $"res fit {aw} {ah}", 10000);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_fsResPage != page) return;
+                if (ParseRes(reply) is { } fitted) _fsFitted = fitted;
+                else _fsResPage = null;      // refused or no answer
+            });
+        });
+    }
+
+    static (int W, int H)? ParseRes(string? reply)
+    {
+        if (reply is null || !reply.StartsWith("ok ")) return null;
+        var p = reply[3..].Trim().Split('x');
+        return p.Length == 2 && int.TryParse(p[0], out var w) && int.TryParse(p[1], out var h) && w > 0 && h > 0 ? (w, h) : null;
+    }
+
+    void RestoreGuestResolution()
+    {
+        if (_fsResPage is not { } page) return;
+        _fsResPage = null;
+        if (!page.Vm.Running) return;
+        if (_fsFitted.W > 0 && page.GuestSize != _fsFitted)
+        {
+            _restorePage = page;
+            _restoreTo = _fsGuestBefore;
+            return;
+        }
+        SendRes(page, _fsGuestBefore);
+    }
+
+    void RestoreWhenGameEnds(VmPage page)
+    {
+        if (_restorePage != page || _fullScreen) return;
+        if (!page.Vm.Running) { _restorePage = null; return; }
+        if (page.GuestSize != _fsFitted) return;
+        _restorePage = null;
+        SendRes(page, _restoreTo);
+    }
+
+    static void SendRes(VmPage page, (int W, int H) size)
+    {
+        var name = page.Vm.Name;
+        Task.Run(() => AgentBridge.TryRequest(name, $"res fit {size.W} {size.H}", 10000));
+    }
+
+    void ExitFullScreen()
+    {
+        if (!_fullScreen) return;
+        _fullScreen = false;
+        _fsTimer.Stop();
+        FullScreenBar.IsOpen = false;
+        foreach (var p in Pages.Children.OfType<VmPage>()) p.Stretch = false;
+        RestoreGuestResolution();
+        foreach (var e in new UIElement[] { MainMenu, MainToolBar, StatusBar, LibraryPane, LibrarySplitter, TabStrip })
+            e.Visibility = Visibility.Visible;
+        LibraryColumn.Width = _fsLibraryWidth;
+        LibraryColumn.MinWidth = _fsLibraryMin;
+        SplitterColumn.Width = new GridLength(5);
+        Pages.Margin = _fsPagesMargin;
+        Background = _fsBackground;
+        WindowState = WindowState.Normal;
+        WindowStyle = WindowStyle.SingleBorderWindow;
+        ResizeMode = ResizeMode.CanResize;
+        Left = _fsBounds.Left; Top = _fsBounds.Top; Width = _fsBounds.Width; Height = _fsBounds.Height;
+        if (_fsState == WindowState.Maximized) WindowState = WindowState.Maximized;
+        UpdateCommands();
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            if (CurrentPage is not { } page) return;
+            page.Relayout();
+            page.FocusConsole();
+            FitWindowTo(page);
+        });
+    }
+
+    void UpdateFullScreenBar()
+    {
+        if (!_fullScreen) return;
+        var show = false;
+        if (IsActive && CurrentPage?.PointerMode != PointerMode.Captured && PresentationSource.FromVisual(this) is { } src)
+        {
+            Native.GetCursorPos(out var p);
+            var top = PointToScreen(new Point(0, 0));
+            var dpi = src.CompositionTarget!.TransformToDevice.M22;
+            var barHeight = FullScreenBar.IsOpen && FullScreenBar.Child is FrameworkElement c ? c.ActualHeight * dpi : 0;
+            var y = p.Y - top.Y;
+            show = DateTime.Now < _fsBarUntil || y <= 1 || (FullScreenBar.IsOpen && y < barHeight + 12 * dpi);
+        }
+        if (show != FullScreenBar.IsOpen) FullScreenBar.IsOpen = show;
+        if (show && FullScreenBar.Child is FrameworkElement child)
+        {
+            FullScreenBar.PlacementTarget = this;
+            FullScreenBar.HorizontalOffset = Math.Max(0, (ActualWidth - child.ActualWidth) / 2);
+            FullScreenBar.VerticalOffset = 0;
+        }
+    }
 
     void FitWindow_Click(object sender, RoutedEventArgs e)
     {
         if (CurrentPage is { } page) FitWindowTo(page);
     }
 
-    /// <summary>
-    /// The screen is always shown 1:1. In a normal window, size the window so the tab shows the guest screen
-    /// exactly, as VMware's "fit window" does. A maximized window stays as it is and the screen scrolls instead.
-    /// </summary>
     void FitWindowTo(VmPage page)
     {
-        if (WindowState != WindowState.Normal || !page.ShowingConsole) return;
+        if (WindowState != WindowState.Normal || !page.ShowingConsole || _fullScreen) return;
         var (gw, gh) = page.GuestSize;
         var (aw, ah) = page.AreaSize;
         if (gw <= 0 || aw <= 0) return;
@@ -718,7 +987,6 @@ public partial class MainWindow : Window
         var work = SystemParameters.WorkArea;
         Width = Math.Min(work.Width, ActualWidth + (gw - aw) / dpi);
         Height = Math.Min(work.Height, ActualHeight + (gh - ah) / dpi);
-        // Keep it on screen after growing.
         Left = Math.Max(work.Left, Math.Min(Left, work.Right - Width));
         Top = Math.Max(work.Top, Math.Min(Top, work.Bottom - Height));
     }

@@ -5,11 +5,7 @@
  * Based on EtherDFS - a network drive for DOS running over raw ethernet
  * http://etherdfs.sourceforge.net (trunk after v0.8.3)
  *
- * Virarth's changes: the requests go to the host through Virarth's QEMU device virarth-rpc (I/O ports
- * 5F0h-5F3h, see sendquery) instead of a packet driver, and are answered by DosShareServer in Virarth
- * (same EDF5 requests, see protocol.txt, without the Ethernet header); arguments "VIRSF [X:] [/Q] [/U]";
- * at load, the guest's code page goes to the host and the host's local time comes back.
- * Built with Open Watcom by agent\build.ps1.
+ * Virarth's changes: requests go to the host through the virarth-rpc device instead of a packet driver.
  *
  * Copyright (C) 2017-2023 Mateusz Viste
  * Copyright (C) 2026 Virarth contributors
@@ -33,33 +29,29 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-#include <i86.h>     /* union INTPACK */
-#include "chint.h"   /* _mvchain_intr() */
-#include "version.h" /* program & protocol version */
+#include <i86.h>
+#include "chint.h"
+#include "version.h"
 
-/* set DEBUGLEVEL to 0, 1 or 2 to turn on debug mode with desired verbosity */
+/* 0, 1 or 2 */
 #define DEBUGLEVEL 0
 
-/* the size of the request/answer buffer: 60 bytes of (EtherDFS) headers, then up to 4096 bytes of a file
- * per read or write */
+/* 60 bytes of (EtherDFS) headers, then up to 4096 bytes of file data */
 #define FRAMESIZE (60 + 4096 + 8)
 
-/* virarth-rpc, Virarth's QEMU device (hw/misc/virarth-rpc.c in virarth-rpc.patch) */
+/* virarth-rpc (hw/misc/virarth-rpc.c) */
 #define RPC_CMD  0x5F0   /* W: 0 = reset, 1 = send the request */
 #define RPC_STAT 0x5F1   /* R: 0 idle, 1 host busy, 2 answer ready, 3 no host; FFh: no device */
 #define RPC_DATA 0x5F2   /* RW16: request length, then the request; answer length, then the answer */
 
-/* Virarth's own queries. HELLO: the guest's code page (and "V2") out, the host's local time back (and from a
- * V2 host, flags: 1 = the VM shares a folder). POLL: AX 1 back when the host wants the VM shut down. BYE: DOS'
- * buffers are written, the host can power off. */
+/* HELLO: code page out, local time + flags (1 = shared folder) back. POLL: AX=1 = shut down. BYE: flushed. */
 #define AL_HELLO 0xF0
 #define AL_POLL  0xF1
 #define AL_BYE   0xF2
 
-#include "dosstruc.h" /* definitions of structures used by DOS */
-#include "globals.h"  /* global variables used by etherdfs */
+#include "dosstruc.h"
+#include "globals.h"
 
-/* define NULL, for readability of the code */
 #ifndef NULL
   #define NULL (void *)0
 #endif
@@ -68,7 +60,6 @@
 #pragma code_seg(BEGTEXT, CODE)
 
 
-/* copies l bytes from *s to *d */
 static void copybytes(void far *d, void far *s, unsigned int l) {
   while (l != 0) {
     l--;
@@ -87,8 +78,7 @@ static unsigned short mystrlen(void far *s) {
   return(res);
 }
 
-/* returns -1 if the NULL-terminated s string contains any wildcard (?, *)
- * character. otherwise returns the length of the string. */
+/* -1 if s contains a wildcard, else its length */
 static int len_if_no_wildcards(char far *s) {
   int r = 0;
   for (;;) {
@@ -103,13 +93,10 @@ static int len_if_no_wildcards(char far *s) {
 }
 
 
-/* translates a drive letter (either upper- or lower-case) into a number (A=0,
- * B=1, C=2, etc) */
 #define DRIVETONUM(x) (((x) >= 'a') && ((x) <= 'z')?x-'a':x-'A')
 
 
-/* all the calls I support are in the range AL=0..2Eh - the list below serves
- * as a convenience to compare AL (subfunction) values */
+/* INT 2Fh AH=11h subfunctions (AL) */
 enum AL_SUBFUNCTIONS {
   AL_INSTALLCHK = 0x00,
   AL_RMDIR      = 0x01,
@@ -136,7 +123,6 @@ enum AL_SUBFUNCTIONS {
   AL_UNKNOWN    = 0xFF
 };
 
-/* this table makes it easy to figure out if I want a subfunction or not */
 static unsigned char supportedfunctions[0x2F] = {
   AL_INSTALLCHK,  /* 0x00 */
   AL_RMDIR,       /* 0x01 */
@@ -187,49 +173,15 @@ static unsigned char supportedfunctions[0x2F] = {
   AL_SPOPNFIL     /* 0x2E */
 };
 
-/*
-an INTPACK struct contains following items:
-regs.w.gs
-regs.w.fs
-regs.w.es
-regs.w.ds
-regs.w.di
-regs.w.si
-regs.w.bp
-regs.w.sp
-regs.w.bx
-regs.w.dx
-regs.w.cx
-regs.w.ax
-regs.w.ip
-regs.w.cs
-regs.w.flags (AND with INTR_CF to fetch the CF flag - INTR_CF is defined as 0x0001)
-
-regs.h.bl
-regs.h.bh
-regs.h.dl
-regs.h.dh
-regs.h.cl
-regs.h.ch
-regs.h.al
-regs.h.ah
-*/
-
-
-/* sends the query in glob_pktdrv_sndbuff (arguments from offset 60) to the host through virarth-rpc and
- * waits for the answer, which lands in the same buffer: its data at offset 60, AX at 58. Returns the length
- * of the answer's data, or 0xFFFF on error (no host, or none within about 2 seconds).
- * The request is bytes 56.. of the buffer: protocol version, sequence, drive, AL, then the arguments. */
+/* answer data lands at offset 60, AX at 58; returns the data length, or 0xFFFF (no host, ~2 s timeout) */
 static unsigned short sendquery(unsigned char query, unsigned char drive, unsigned short bufflen, unsigned char **replyptr, unsigned short **replyax) {
   static unsigned char seq;
   unsigned short len, words, ticks = 0;
-  unsigned char volatile status = 0; /* set by inline assembler; not "st", the FPU's stack register to it */
+  unsigned char volatile status = 0; /* not "st": an FPU register name in inline asm */
   unsigned char t;
-  unsigned short p = (unsigned short)(glob_pktdrv_sndbuff + 56);   /* its offset in DS, for SI/DI */
-  unsigned char volatile far *rtc = (unsigned char far *)0x46C; /* the BIOS tick count (18.2 Hz), low byte */
+  unsigned short p = (unsigned short)(glob_pktdrv_sndbuff + 56);
+  unsigned char volatile far *rtc = (unsigned char far *)0x46C; /* BIOS tick count, low byte */
 
-  /* resolve remote drive - no need to validate it, it has been validated
-   * already by inthandler() */
   drive = glob_data.ldrv[drive];
 
   if (bufflen > FRAMESIZE - 60) return(0xFFFFu);
@@ -237,11 +189,10 @@ static unsigned short sendquery(unsigned char query, unsigned char drive, unsign
   glob_pktdrv_sndbuff[56] = PROTOVER;
   glob_pktdrv_sndbuff[57] = seq;
   glob_pktdrv_sndbuff[58] = drive;
-  glob_pktdrv_sndbuff[59] = query; /* AL value (query) */
+  glob_pktdrv_sndbuff[59] = query;
   len = bufflen + 4;
   words = (len + 1) >> 1;
 
-  /* reset, the length, the request (DS:SI), send */
   _asm {
     push si
     push cx
@@ -264,7 +215,6 @@ static unsigned short sendquery(unsigned char query, unsigned char drive, unsign
     pop si
   }
 
-  /* wait for the answer; the host is a process on the same PC, so this is usually well under a tick */
   t = *rtc;
   for (;;) {
     _asm {
@@ -275,14 +225,13 @@ static unsigned short sendquery(unsigned char query, unsigned char drive, unsign
       pop dx
     }
     if (status == 2) break;
-    if (status != 1) return(0xFFFFu);            /* 3: no host; 0 or FFh: no request, no device */
+    if (status != 1) return(0xFFFFu);            /* 3: no host; 0/FFh: no request/device */
     if (*rtc != t) {
       t = *rtc;
       if (++ticks > 36) return(0xFFFFu);          /* ~2 seconds */
     }
   }
 
-  /* the answer's length, then the answer (ES:DI, ES = DS) */
   _asm {
     push dx
     mov dx, RPC_DATA
@@ -303,7 +252,7 @@ static unsigned short sendquery(unsigned char query, unsigned char drive, unsign
     mov cx, words
     mov dx, RPC_DATA
     cld
-    db 0F3h, 6Dh      /* rep insw (Watcom's inline assembler won't take the mnemonic) */
+    db 0F3h, 6Dh      /* rep insw (Watcom inline asm rejects the mnemonic) */
     pop dx
     pop cx
     pop di
@@ -316,24 +265,20 @@ static unsigned short sendquery(unsigned char query, unsigned char drive, unsign
 }
 
 
-/* reset CF (set on error only) and AX (expected to contain the error code,
- * I might set it later) - I assume a success */
 #define SUCCESSFLAG glob_intregs.w.ax = 0; glob_intregs.w.flags &= ~(INTR_CF);
 #define FAILFLAG(x) {glob_intregs.w.ax = x; glob_intregs.w.flags |= INTR_CF;}
 
-/* this function contains the logic behind INT 2F processing */
 void process2f(void) {
 #if DEBUGLEVEL > 0
   char far *dbg_msg = NULL;
 #endif
   short i;
   unsigned char *answer;
-  unsigned char *buff; /* pointer to the "query arguments" part of glob_pktdrv_sndbuff */
+  unsigned char *buff;
   unsigned char subfunction;
-  unsigned short *ax; /* used to collect the resulting value of AX */
+  unsigned short *ax;
   buff = glob_pktdrv_sndbuff + 60;
 
-  /* DEBUG output (RED) */
 #if DEBUGLEVEL > 0
   dbg_xpos &= 511;
   dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x4e00 | ' ';
@@ -342,34 +287,27 @@ void process2f(void) {
   dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x4e00 | ' ';
 #endif
 
-  /* remember the AL register (0x2F subfunction id) */
   subfunction = glob_intregs.h.al;
 
-  /* if we got here, then the call is definitely for us. set AX and CF to */
-  /* 'success' (being a natural optimist I assume success) */
   SUCCESSFLAG;
 
-  /* look what function is called exactly and process it */
   switch (subfunction) {
-    case AL_RMDIR: /*** 01h: RMDIR ******************************************/
-      /* RMDIR is like MKDIR, but I need to check if dir is not current first */
+    case AL_RMDIR:
+      /* like MKDIR, but not the current directory */
       for (i = 0; glob_sdaptr->fn1[i] != 0; i++) {
         if (glob_sdaptr->fn1[i] != glob_sdaptr->drive_cdsptr[i]) goto proceedasmkdir;
       }
-      FAILFLAG(16); /* err 16 = "attempted to remove current directory" */
+      FAILFLAG(16);
       break;
       proceedasmkdir:
-    case AL_MKDIR: /*** 03h: MKDIR ******************************************/
+    case AL_MKDIR:
       i = mystrlen(glob_sdaptr->fn1);
-      /* fn1 must be at least 2 bytes long */
       if (i < 2) {
-        FAILFLAG(3); /* "path not found" */
+        FAILFLAG(3);
         break;
       }
-      /* copy fn1 to buff (but skip drive part) */
       i -= 2;
       copybytes(buff, glob_sdaptr->fn1 + 2, i);
-      /* send query providing fn1 */
       if (sendquery(subfunction, glob_reqdrv, i, &answer, &ax) == 0) {
         glob_intregs.w.ax = *ax;
         if (*ax != 0) glob_intregs.w.flags |= INTR_CF;
@@ -377,34 +315,24 @@ void process2f(void) {
         FAILFLAG(2);
       }
       break;
-    case AL_CHDIR: /*** 05h: CHDIR ******************************************/
-      /* The INT 2Fh/1105h redirector callback is executed by DOS when
-       * changing directories. The Phantom authors (and RBIL contributors)
-       * clearly thought that it was the redirector's job to update the CDS,
-       * but in fact the callback is only meant to validate that the target
-       * directory exists; DOS subsequently updates the CDS. */
-      /* fn1 must be at least 2 bytes long */
+    case AL_CHDIR:
+      /* only validates the directory; DOS updates the CDS itself */
       i = mystrlen(glob_sdaptr->fn1);
       if (i < 2) {
-        FAILFLAG(3); /* "path not found" */
+        FAILFLAG(3);
         break;
       }
-      /* copy fn1 to buff (but skip the drive: part) */
       i -= 2;
       copybytes(buff, glob_sdaptr->fn1 + 2, i);
-      /* send query providing fn1 */
       if (sendquery(AL_CHDIR, glob_reqdrv, i, &answer, &ax) == 0) {
         glob_intregs.w.ax = *ax;
         if (*ax != 0) glob_intregs.w.flags |= INTR_CF;
       } else {
-        FAILFLAG(3); /* "path not found" */
+        FAILFLAG(3);
       }
       break;
-    case AL_CLSFIL: /*** 06h: CLSFIL ****************************************/
-      /* my only job is to decrement the SFT's handle count (which I didn't
-       * have to increment during OPENFILE since DOS does it... talk about
-       * consistency. I also inform the server about this, just so it knows */
-      /* ES:DI points to the SFT */
+    case AL_CLSFIL:
+      /* the redirector decrements the handle count (DOS incremented it on open) */
       {
       struct sftstruct far *sftptr = MK_FP(glob_intregs.x.es, glob_intregs.x.di);
       if (sftptr->handle_count > 0) sftptr->handle_count--;
@@ -414,23 +342,17 @@ void process2f(void) {
       }
       }
       break;
-    case AL_CMMTFIL: /*** 07h: CMMTFIL **************************************/
-      /* I have nothing to do here */
+    case AL_CMMTFIL:
       break;
-    case AL_READFIL: /*** 08h: READFIL **************************************/
-      { /* ES:DI points to the SFT (whose file_pos needs to be updated) */
-        /* CX = number of bytes to read (to be updated with number of bytes actually read) */
-        /* SDA DTA = read buffer */
+    case AL_READFIL:
+      {
       struct sftstruct far *sftptr = MK_FP(glob_intregs.x.es, glob_intregs.x.di);
       unsigned short totreadlen;
-      /* is the file open for write-only? */
       if (sftptr->open_mode & 1) {
-        FAILFLAG(5); /* "access denied" */
+        FAILFLAG(5);
         break;
       }
-      /* return immediately if the caller wants to read 0 bytes */
       if (glob_intregs.x.cx == 0) break;
-      /* do multiple read operations so chunks can fit in my eth frames */
       totreadlen = 0;
       for (;;) {
         int chunklen, len;
@@ -439,21 +361,21 @@ void process2f(void) {
         } else {
           chunklen = FRAMESIZE - 60;
         }
-        /* query is OOOOSSLL (offset, start sector, lenght to read) */
+        /* OOOOSSLL: offset, start sector, length */
         ((unsigned long *)buff)[0] = sftptr->file_pos + totreadlen;
         ((unsigned short *)buff)[2] = sftptr->start_sector;
         ((unsigned short *)buff)[3] = chunklen;
         len = sendquery(AL_READFIL, glob_reqdrv, 8, &answer, &ax);
-        if (len == 0xFFFFu) { /* network error */
+        if (len == 0xFFFFu) {
           FAILFLAG(2);
           break;
-        } else if (*ax != 0) { /* backend error */
+        } else if (*ax != 0) {
           FAILFLAG(*ax);
           break;
-        } else { /* success */
+        } else {
           copybytes(glob_sdaptr->curr_dta + totreadlen, answer, len);
           totreadlen += len;
-          if ((len < chunklen) || (totreadlen == glob_intregs.x.cx)) { /* EOF - update SFT and break out */
+          if ((len < chunklen) || (totreadlen == glob_intregs.x.cx)) {
             sftptr->file_pos += totreadlen;
             glob_intregs.x.cx = totreadlen;
             break;
@@ -462,67 +384,60 @@ void process2f(void) {
       }
       }
       break;
-    case AL_WRITEFIL: /*** 09h: WRITEFIL ************************************/
-      { /* ES:DI points to the SFT (whose file_pos needs to be updated) */
-        /* CX = number of bytes to write (to be updated with number of bytes actually written) */
-        /* SDA DTA = read buffer */
+    case AL_WRITEFIL:
+      {
       struct sftstruct far *sftptr = MK_FP(glob_intregs.x.es, glob_intregs.x.di);
       unsigned short bytesleft, chunklen, written = 0;
-      /* is the file open for read-only? */
       if ((sftptr->open_mode & 3) == 0) {
-        FAILFLAG(5); /* "access denied" */
+        FAILFLAG(5);
         break;
       }
-      /* TODO FIXME I should update the file's time in the SFT here */
-      /* do multiple write operations so chunks can fit in my eth frames */
       bytesleft = glob_intregs.x.cx;
 
-      do { /* MUST do at least one loop so 0-bytes write calls are sent to ethersrv, */
-           /* this is required because a 0-bytes write means "truncate"              */
+      do { /* at least once: a 0-byte write means "truncate" */
         unsigned short len;
         chunklen = bytesleft;
         if (chunklen > FRAMESIZE - 66) chunklen = FRAMESIZE - 66;
-        /* query is OOOOSS (file offset, start sector/fileid) */
+        /* OOOOSS: offset, start sector */
         ((unsigned long *)buff)[0] = sftptr->file_pos;
         ((unsigned short *)buff)[2] = sftptr->start_sector;
         copybytes(buff + 6, glob_sdaptr->curr_dta + written, chunklen);
         len = sendquery(AL_WRITEFIL, glob_reqdrv, chunklen + 6, &answer, &ax);
-        if (len == 0xFFFFu) { /* network error */
+        if (len == 0xFFFFu) {
           FAILFLAG(2);
           break;
-        } else if ((*ax != 0) || (len != 2)) { /* backend error */
+        } else if ((*ax != 0) || (len != 2)) {
           FAILFLAG(*ax);
           break;
-        } else { /* success - write amount of bytes written into CX and update SFT */
+        } else {
           len = ((unsigned short *)answer)[0];
           written += len;
           bytesleft -= len;
           glob_intregs.x.cx = written;
           sftptr->file_pos += len;
           if (sftptr->file_pos > sftptr->file_size) sftptr->file_size = sftptr->file_pos;
-          if (len != chunklen) break; /* something bad happened on the other side */
+          if (len != chunklen) break;
         }
       } while (bytesleft > 0);
       }
       break;
-    case AL_LOCKFIL: /*** 0Ah: LOCKFIL **************************************/
+    case AL_LOCKFIL:
       {
       struct sftstruct far *sftptr = MK_FP(glob_intregs.x.es, glob_intregs.x.di);
       ((unsigned short *)buff)[0] = glob_intregs.x.cx;
       ((unsigned short *)buff)[1] = sftptr->start_sector;
-      if (glob_intregs.h.bl > 1) FAILFLAG(2); /* BL should be either 0 (lock) or 1 (unlock) */
-      /* copy 8*CX bytes from DS:DX to buff+4 (parameters block) */
+      if (glob_intregs.h.bl > 1) FAILFLAG(2); /* BL: 0 lock, 1 unlock */
       copybytes(buff + 4, MK_FP(glob_intregs.x.ds, glob_intregs.x.dx), glob_intregs.x.cx << 3);
       if (sendquery(AL_LOCKFIL + glob_intregs.h.bl, glob_reqdrv, (glob_intregs.x.cx << 3) + 4, &answer, &ax) != 0) {
         FAILFLAG(2);
       }
       }
       break;
-    case AL_UNLOCKFIL: /*** 0Bh: UNLOCKFIL **********************************/
-      /* Nothing here - this isn't supposed to be used by DOS 4+ */
+    case AL_UNLOCKFIL:
+      /* not used by DOS 4+ */
       FAILFLAG(2);
       break;
-    case AL_DISKSPACE: /*** 0Ch: get disk information ***********************/
+    case AL_DISKSPACE:
       if (sendquery(AL_DISKSPACE, glob_reqdrv, 0, &answer, &ax) == 6) {
         glob_intregs.w.ax = *ax; /* sectors per cluster */
         glob_intregs.w.bx = ((unsigned short *)answer)[0]; /* total clusters */
@@ -532,18 +447,14 @@ void process2f(void) {
         FAILFLAG(2);
       }
       break;
-    case AL_SETATTR: /*** 0Eh: SETATTR **************************************/
-      /* sdaptr->fn1 -> file to set attributes for
-         stack word -> new attributes (stack must not be changed!) */
-      /* fn1 must be at least 2 characters long */
+    case AL_SETATTR:
+      /* new attributes are the stack word */
       i = mystrlen(glob_sdaptr->fn1);
       if (i < 2) {
         FAILFLAG(2);
         break;
       }
-      /* */
       buff[0] = glob_reqstkword;
-      /* copy fn1 to buff (but without the drive part) */
       copybytes(buff + 1, glob_sdaptr->fn1 + 2, i - 2);
     #if DEBUGLEVEL > 0
       dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x1000 | dbg_hexc[(glob_reqstkword >> 4) & 15];
@@ -556,7 +467,7 @@ void process2f(void) {
         FAILFLAG(*ax);
       }
       break;
-    case AL_GETATTR: /*** 0Fh: GETATTR **************************************/
+    case AL_GETATTR:
       i = mystrlen(glob_sdaptr->fn1);
       if (i < 2) {
         FAILFLAG(2);
@@ -569,13 +480,8 @@ void process2f(void) {
         FAILFLAG(2);
       } else if ((i != 9) || (*ax != 0)) {
         FAILFLAG(*ax);
-      } else { /* all good */
-        /* CX = timestamp
-         * DX = datestamp
-         * BX:DI = fsize
-         * AX = attr
-         * NOTE: Undocumented DOS talks only about setting AX, no fsize, time
-         *       and date, these are documented in RBIL and used by SHSUCDX */
+      } else {
+        /* time/date/size per RBIL (Undocumented DOS only sets AX) */
         glob_intregs.w.cx = ((unsigned short *)answer)[0]; /* time */
         glob_intregs.w.dx = ((unsigned short *)answer)[1]; /* date */
         glob_intregs.w.bx = ((unsigned short *)answer)[3]; /* fsize hi word */
@@ -583,21 +489,18 @@ void process2f(void) {
         glob_intregs.w.ax = answer[8];                     /* file attribs */
       }
       break;
-    case AL_RENAME: /*** 11h: RENAME ****************************************/
-      /* sdaptr->fn1 = old name
-       * sdaptr->fn2 = new name */
-      /* is the operation for the SAME drive? */
+    case AL_RENAME:
       if (glob_sdaptr->fn1[0] != glob_sdaptr->fn2[0]) {
         FAILFLAG(2);
         break;
       }
-      /* prepare the query (LSSS...DDD...) */
+      /* LSSS...DDD... */
       i = mystrlen(glob_sdaptr->fn1);
       if (i < 2) {
         FAILFLAG(2);
         break;
       }
-      i -= 2; /* trim out the drive: part (C:\FILE --> \FILE) */
+      i -= 2;
       buff[0] = i;
       copybytes(buff + 1, glob_sdaptr->fn1 + 2, i);
       i = len_if_no_wildcards(glob_sdaptr->fn2);
@@ -605,9 +508,8 @@ void process2f(void) {
         FAILFLAG(3);
         break;
       }
-      i -= 2; /* trim out the drive: part (C:\FILE --> \FILE) */
+      i -= 2;
       copybytes(buff + 1 + buff[0], glob_sdaptr->fn2 + 2, i);
-      /* send the query out */
       i = sendquery(AL_RENAME, glob_reqdrv, 1 + buff[0] + i, &answer, &ax);
       if (i != 0) {
         FAILFLAG(2);
@@ -615,11 +517,10 @@ void process2f(void) {
         FAILFLAG(*ax);
       }
       break;
-    case AL_DELETE: /*** 13h: DELETE ****************************************/
+    case AL_DELETE:
     #if DEBUGLEVEL > 0
       dbg_msg = glob_sdaptr->fn1;
     #endif
-      /* compute length of fn1 and copy it to buff (w/o the 'drive:' part) */
       i = mystrlen(glob_sdaptr->fn1);
       if (i < 2) {
         FAILFLAG(2);
@@ -627,7 +528,6 @@ void process2f(void) {
       }
       i -= 2;
       copybytes(buff, glob_sdaptr->fn1 + 2, i);
-      /* send query */
       i = sendquery(AL_DELETE, glob_reqdrv, i, &answer, &ax);
       if ((unsigned short)i == 0xffffu) {
         FAILFLAG(2);
@@ -635,21 +535,20 @@ void process2f(void) {
         FAILFLAG(*ax);
       }
       break;
-    case AL_OPEN: /*** 16h: OPEN ********************************************/
-    case AL_CREATE: /*** 17h: CREATE ****************************************/
-    case AL_SPOPNFIL: /*** 2Eh: SPOPNFIL ************************************/
+    case AL_OPEN:
+    case AL_CREATE:
+    case AL_SPOPNFIL:
     #if DEBUGLEVEL > 0
       dbg_msg = glob_sdaptr->fn1;
     #endif
-      /* fail if fn1 contains any wildcard, otherwise get len of fn1 */
       i = len_if_no_wildcards(glob_sdaptr->fn1);
       if (i < 2) {
         FAILFLAG(3);
         break;
       }
       i -= 2;
-      /* prepare and send query (SSCCMMfff...) */
-      ((unsigned short *)buff)[0] = glob_reqstkword; /* WORD from the stack */
+      /* SSCCMMfff... */
+      ((unsigned short *)buff)[0] = glob_reqstkword;
       ((unsigned short *)buff)[1] = glob_sdaptr->spop_act; /* action code (SPOP only) */
       ((unsigned short *)buff)[2] = glob_sdaptr->spop_mode; /* open mode (SPOP only) */
       copybytes(buff + 6, glob_sdaptr->fn1 + 2, i);
@@ -659,20 +558,17 @@ void process2f(void) {
       } else if ((i != 25) || (*ax != 0)) {
         FAILFLAG(*ax);
       } else {
-        /* ES:DI contains an uninitialized SFT */
         struct sftstruct far *sftptr = MK_FP(glob_intregs.x.es, glob_intregs.x.di);
-        /* special treatment for SPOP, (set open_mode and return CX, too) */
         if (subfunction == AL_SPOPNFIL) {
           glob_intregs.w.cx = ((unsigned short *)answer)[11];
         }
-        if (sftptr->open_mode & 0x8000) { /* if bit 15 is set, then it's a "FCB open", and requires the internal DOS "Set FCB Owner" function to be called */
-          /* TODO FIXME set_sft_owner() */
+        if (sftptr->open_mode & 0x8000) { /* FCB open: would need DOS "Set FCB Owner" (not done) */
         #if DEBUGLEVEL > 0
           dbg_VGA[25*80] = 0x1700 | '$';
         #endif
         }
         sftptr->file_attr = answer[0];
-        sftptr->dev_info_word = 0x8040 | glob_reqdrv; /* mark device as network & unwritten drive */
+        sftptr->dev_info_word = 0x8040 | glob_reqdrv; /* network, unwritten */
         sftptr->dev_drvr_ptr = NULL;
         sftptr->start_sector = ((unsigned short *)answer)[10];
         sftptr->file_time = ((unsigned long *)answer)[3];
@@ -683,192 +579,106 @@ void process2f(void) {
         sftptr->rel_sector = 0xffff;
         sftptr->abs_sector = 0xffff;
         sftptr->dir_sector = 0;
-        sftptr->dir_entry_no = 0xff; /* why such value? no idea, PHANTOM.C uses that, too */
+        sftptr->dir_entry_no = 0xff; /* as PHANTOM.C */
         copybytes(sftptr->file_name, answer + 1, 11);
       }
       break;
-    case AL_FINDFIRST: /*** 1Bh: FINDFIRST **********************************/
-    case AL_FINDNEXT:  /*** 1Ch: FINDNEXT ***********************************/
+    case AL_FINDFIRST:
+    case AL_FINDNEXT:
       {
-      /* AX = 111Bh
-      SS = DS = DOS DS
-      [DTA] = uninitialized 21-byte findfirst search data
-      (see #01626 at INT 21/AH=4Eh)
-      SDA first filename pointer (FN1, 9Eh) -> fully-qualified search template
-      SDA CDS pointer -> current directory structure for drive with file
-      SDA search attribute = attribute mask for search
-
-      Return:
-      CF set on error
-      AX = DOS error code (see #01680 at INT 21/AH=59h/BX=0000h)
-           -> http://www.ctyme.com/intr/rb-3012.htm
-      CF clear if successful
-      [DTA] = updated findfirst search data
-      (bit 7 of first byte must be set)
-      [DTA+15h] = standard directory entry for file (see #01352)
-
-      FindNext is the same, but only DTA should be used to fetch search params
-      */
+      /* FindFirst takes its arguments from the SDA, FindNext from the DTA (RBIL INT 2F/111Bh) */
       struct sdbstruct far *dta;
 
 #if DEBUGLEVEL > 0
       dbg_msg = glob_sdaptr->fn1;
 #endif
-      /* prepare the query buffer (i must provide query's length) */
       if (subfunction == AL_FINDFIRST) {
         dta = (struct sdbstruct far *)(glob_sdaptr->curr_dta);
-        /* FindFirst needs to fetch search arguments from SDA */
-        buff[0] = glob_sdaptr->srch_attr; /* file attributes to look for */
-        /* copy fn1 (w/o drive) to buff */
+        buff[0] = glob_sdaptr->srch_attr;
         for (i = 2; glob_sdaptr->fn1[i] != 0; i++) buff[i-1] = glob_sdaptr->fn1[i];
-        i--; /* adjust i because its one too much otherwise */
-      } else { /* FindNext needs to fetch search arguments from DTA (es:di) */
+        i--;
+      } else {
         dta = MK_FP(glob_intregs.x.es, glob_intregs.x.di);
         ((unsigned short *)buff)[0] = dta->par_clstr;
         ((unsigned short *)buff)[1] = dta->dir_entry;
         buff[4] = dta->srch_attr;
-        /* copy search template to buff */
         for (i = 0; i < 11; i++) buff[i+5] = dta->srch_tmpl[i];
-        i += 5; /* i must provide the exact query's length */
+        i += 5;
       }
-      /* send query to remote peer and wait for answer */
       i = sendquery(subfunction, glob_reqdrv, i, &answer, &ax);
       if (i == 0xffffu) {
         if (subfunction == AL_FINDFIRST) {
-          FAILFLAG(2); /* a failed findfirst returns error 2 (file not found) */
+          FAILFLAG(2); /* file not found */
         } else {
-          FAILFLAG(18); /* a failed findnext returns error 18 (no more files) */
+          FAILFLAG(18); /* no more files */
         }
         break;
       } else if ((*ax != 0) || (i != 24)) {
         FAILFLAG(*ax);
         break;
       }
-      /* fill in the directory entry 'found_file' (32 bytes)
-       * 00h unsigned char fname[11]
-       * 0Bh unsigned char fattr (1=RO 2=HID 4=SYS 8=VOL 16=DIR 32=ARCH 64=DEV)
-       * 0Ch unsigned char f1[10]
-       * 16h unsigned short time_lstupd
-       * 18h unsigned short date_lstupd
-       * 1Ah unsigned short start_clstr  *optional*
-       * 1Ch unsigned long fsize
-       */
-      copybytes(glob_sdaptr->found_file.fname, answer+1, 11); /* found file name */
-      glob_sdaptr->found_file.fattr = answer[0]; /* found file attributes */
-      glob_sdaptr->found_file.time_lstupd = ((unsigned short *)answer)[6]; /* time (word) */
-      glob_sdaptr->found_file.date_lstupd = ((unsigned short *)answer)[7]; /* date (word) */
-      glob_sdaptr->found_file.start_clstr = 0; /* start cluster (I don't care) */
-      glob_sdaptr->found_file.fsize = ((unsigned long *)answer)[4]; /* fsize (word) */
+      copybytes(glob_sdaptr->found_file.fname, answer+1, 11);
+      glob_sdaptr->found_file.fattr = answer[0];
+      glob_sdaptr->found_file.time_lstupd = ((unsigned short *)answer)[6];
+      glob_sdaptr->found_file.date_lstupd = ((unsigned short *)answer)[7];
+      glob_sdaptr->found_file.start_clstr = 0;
+      glob_sdaptr->found_file.fsize = ((unsigned long *)answer)[4];
 
-      /* put things into DTA so I can understand where I left should FindNext
-       * be called - this shall be a valid FindFirst structure (21 bytes):
-       * 00h unsigned char drive letter (7bits, MSB must be set for remote drives)
-       * 01h unsigned char search_tmpl[11]
-       * 0Ch unsigned char search_attr (1=RO 2=HID 4=SYS 8=VOL 16=DIR 32=ARCH 64=DEV)
-       * 0Dh unsigned short entry_count_within_directory
-       * 0Fh unsigned short cluster number of start of parent directory
-       * 11h unsigned char reserved[4]
-       * -- RBIL says: [DTA+15h] = standard directory entry for file
-       * 15h 11-bytes (FCB-style) filename+ext ("FILE0000TXT")
-       * 20h unsigned char attr. of file found (1=RO 2=HID 4=SYS 8=VOL 16=DIR 32=ARCH 64=DEV)
-       * 21h 10-bytes reserved
-       * 2Bh unsigned short file time
-       * 2Dh unsigned short file date
-       * 2Fh unsigned short cluster
-       * 31h unsigned long file size
-       */
-      /* init some stuff only on FindFirst (FindNext contains valid values already) */
+      /* the DTA keeps FindNext's state (21 bytes), then the directory entry at 15h */
       if (subfunction == AL_FINDFIRST) {
-        dta->drv_lett = glob_reqdrv | 128; /* bit 7 set means 'network drive' */
+        dta->drv_lett = glob_reqdrv | 128; /* bit 7: network drive */
         copybytes(dta->srch_tmpl, glob_sdaptr->fcb_fn1, 11);
         dta->srch_attr = glob_sdaptr->srch_attr;
       }
       dta->par_clstr = ((unsigned short *)answer)[10];
       dta->dir_entry = ((unsigned short *)answer)[11];
-      /* then 32 bytes as in the found_file record */
       copybytes(dta + 0x15, &(glob_sdaptr->found_file), 32);
       }
       break;
-    case AL_SKFMEND: /*** 21h: SKFMEND **************************************/
+    case AL_SKFMEND:
     {
       struct sftstruct far *sftptr = MK_FP(glob_intregs.x.es, glob_intregs.x.di);
       ((unsigned short *)buff)[0] = glob_intregs.x.dx;
       ((unsigned short *)buff)[1] = glob_intregs.x.cx;
       ((unsigned short *)buff)[2] = sftptr->start_sector;
-      /* send query to remote peer and wait for answer */
       i = sendquery(AL_SKFMEND, glob_reqdrv, 6, &answer, &ax);
       if (i == 0xffffu) {
         FAILFLAG(2);
       } else if ((*ax != 0) || (i != 4)) {
         FAILFLAG(*ax);
-      } else { /* put new position into DX:AX */
+      } else { /* new position in DX:AX */
         glob_intregs.w.ax = ((unsigned short *)answer)[0];
         glob_intregs.w.dx = ((unsigned short *)answer)[1];
       }
       break;
     }
-    case AL_UNKNOWN_2D: /*** 2Dh: UNKNOWN_2D ********************************/
-      /* this is only called in MS-DOS v4.01, its purpose is unknown. MSCDEX
-       * returns AX=2 there, and so do I. */
+    case AL_UNKNOWN_2D:
+      /* MS-DOS 4.01 only, purpose unknown; MSCDEX returns AX=2 too */
       glob_intregs.w.ax = 2;
       break;
   }
 
-  /* DEBUG */
 #if DEBUGLEVEL > 0
   while ((dbg_msg != NULL) && (*dbg_msg != 0)) dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x4f00 | *(dbg_msg++);
 #endif
 }
 
-/* this function is hooked on INT 2Fh */
 void __interrupt __far inthandler(union INTPACK r) {
-  /* insert a static code signature so I can reliably patch myself later,
-   * this will also contain the DS segment to use and actually set it */
+  /* signature; updatetsrds patches the "mov ax, 0" below with the resident DS */
   _asm {
     jmp SKIPTSRSIG
     TSRSIG DB 'M','V','e','t'
     SKIPTSRSIG:
-    /* save AX */
     push ax
-    /* switch to new (patched) DS */
     mov ax, 0
     mov ds, ax
-    /* save one word from the stack (might be used by SETATTR later)
-     * The original stack should be at SS:BP+30 */
+    /* the caller's stack word at SS:BP+30 (SETATTR's attributes) */
     mov ax, ss:[BP+30]
     mov glob_reqstkword, ax
 
-    /* uncomment the debug code below to insert a stack's dump into snd eth
-     * frame - debugging ONLY! */
-    /*
-    mov ax, ss:[BP+20]
-    mov word ptr [glob_pktdrv_sndbuff+16], ax
-    mov ax, ss:[BP+22]
-    mov word ptr [glob_pktdrv_sndbuff+18], ax
-    mov ax, ss:[BP+24]
-    mov word ptr [glob_pktdrv_sndbuff+20], ax
-    mov ax, ss:[BP+26]
-    mov word ptr [glob_pktdrv_sndbuff+22], ax
-    mov ax, ss:[BP+28]
-    mov word ptr [glob_pktdrv_sndbuff+24], ax
-    mov ax, ss:[BP+30]
-    mov word ptr [glob_pktdrv_sndbuff+26], ax
-    mov ax, ss:[BP+32]
-    mov word ptr [glob_pktdrv_sndbuff+28], ax
-    mov ax, ss:[BP+34]
-    mov word ptr [glob_pktdrv_sndbuff+30], ax
-    mov ax, ss:[BP+36]
-    mov word ptr [glob_pktdrv_sndbuff+32], ax
-    mov ax, ss:[BP+38]
-    mov word ptr [glob_pktdrv_sndbuff+34], ax
-    mov ax, ss:[BP+40]
-    mov word ptr [glob_pktdrv_sndbuff+36], ax
-    */
-    /* restore AX */
     pop ax
   }
 
-  /* DEBUG output (BLUE) */
 #if DEBUGLEVEL > 1
   dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x1e00 | (dbg_hexc[(r.h.ah >> 4) & 0xf]);
   dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x1e00 | (dbg_hexc[r.h.ah & 0xf]);
@@ -877,49 +687,39 @@ void __interrupt __far inthandler(union INTPACK r) {
   dbg_VGA[dbg_startoffset + dbg_xpos++] = 0;
 #endif
 
-  /* Windows starting or ending (broadcasts that go on to the previous handlers below) */
+  /* Windows starting / ending */
   if (r.w.ax == 0x1605) glob_inwin = 1;
   else if (r.w.ax == 0x1606) glob_inwin = 0;
 
-  /* is it a multiplex call for me? */
   if (r.h.ah == glob_multiplexid) {
-    if (r.h.al == 0) { /* install check */
-      r.h.al = 0xff;    /* 'installed' */
-      r.w.bx = 0x5652;  /* "VR" (EtherDFS: "MV") */
-      r.w.cx = 0x7ea;   /* 2026 */
+    if (r.h.al == 0) {
+      r.h.al = 0xff;
+      r.w.bx = 0x5652;  /* "VR" */
+      r.w.cx = 0x7ea;
       return;
     }
-    if ((r.h.al == 1) && (r.x.cx == 0x5652)) { /* get shared data ptr (AX=0, ptr under BX:CX) */
+    if ((r.h.al == 1) && (r.x.cx == 0x5652)) { /* shared data ptr in BX:CX */
       _asm {
         push ds
         pop glob_reqstkword
       }
-      r.w.ax = 0; /* zero out AX */
-      r.w.bx = glob_reqstkword; /* ptr returned at BX:CX */
+      r.w.ax = 0;
+      r.w.bx = glob_reqstkword;
       r.w.cx = FP_OFF(&glob_data);
       return;
     }
   }
 
-  /* if not related to a redirector function (AH=11h), or the function is
-   * an 'install check' (0), or the function is over our scope (2Eh), or it's
-   * an otherwise unsupported function (as pointed out by supportedfunctions),
-   * then call the previous INT 2F handler immediately */
   if ((r.h.ah != 0x11) || (r.h.al == AL_INSTALLCHK) || (r.h.al > 0x2E) || (supportedfunctions[r.h.al] == AL_UNKNOWN)) goto CHAINTOPREVHANDLER;
 
-  /* DEBUG output (GREEN) */
 #if DEBUGLEVEL > 0
   dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x2e00 | (dbg_hexc[(r.h.al >> 4) & 0xf]);
   dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x2e00 | (dbg_hexc[r.h.al & 0xf]);
   dbg_VGA[dbg_startoffset + dbg_xpos++] = 0;
 #endif
 
-  /* determine whether or not the query is meant for a drive I control,
-   * and if not - chain to the previous INT 2F handler */
   if (((r.h.al >= AL_CLSFIL) && (r.h.al <= AL_UNLOCKFIL)) || (r.h.al == AL_SKFMEND) || (r.h.al == AL_UNKNOWN_2D)) {
-  /* ES:DI points to the SFT: if the bottom 6 bits of the device information
-   * word in the SFT are > last drive, then it relates to files not associated
-   * with drives, such as LAN Manager named pipes. */
+  /* SFT at ES:DI; drive in the low 6 bits (> last drive: e.g. named pipes) */
     struct sftstruct far *sft = MK_FP(r.w.es, r.w.di);
     glob_reqdrv = sft->dev_info_word & 0x3F;
   } else {
@@ -936,14 +736,14 @@ void __interrupt __far inthandler(union INTPACK r) {
       case AL_MKDIR:
       case AL_RMDIR:
       case AL_CHDIR:
-      case AL_RENAME: /* check sda.fn1 for drive */
+      case AL_RENAME:
         glob_reqdrv = DRIVETONUM(glob_sdaptr->fn1[0]);
         break;
-      default: /* otherwise check out the CDS (at ES:DI) */
+      default: /* CDS at ES:DI */
         {
         struct cdsstruct far *cds = MK_FP(r.w.es, r.w.di);
         glob_reqdrv = DRIVETONUM(cds->current_path[0]);
-      #if DEBUGLEVEL > 0 /* DEBUG output (ORANGE) */
+      #if DEBUGLEVEL > 0
         dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x6e00 | ('A' + glob_reqdrv);
         dbg_VGA[dbg_startoffset + dbg_xpos++] = 0x6e00 | ':';
       #endif
@@ -951,29 +751,22 @@ void __interrupt __far inthandler(union INTPACK r) {
         break;
     }
   }
-  /* validate drive */
   if ((glob_reqdrv > 25) || (glob_data.ldrv[glob_reqdrv] == 0xff)) {
     goto CHAINTOPREVHANDLER;
   }
 
-  /* This should not be necessary. DOS usually generates an FCB-style name in
-   * the appropriate SDA area. However, in the case of user input such as
-   * 'CD ..' or 'DIR ..' it leaves the fcb area all spaces, hence the need to
-   * normalize the fcb area every time. */
+  /* DOS leaves fcb_fn1 blank for e.g. 'CD ..', so build it from fn1 every time */
   if (r.h.al != AL_DISKSPACE) {
     unsigned short i;
     unsigned char far *path = glob_sdaptr->fn1;
 
-    /* fast forward 'path' to first character of the filename */
     for (i = 0;; i++) {
       if (glob_sdaptr->fn1[i] == '\\') path = glob_sdaptr->fn1 + i + 1;
       if (glob_sdaptr->fn1[i] == 0) break;
     }
 
-    /* clear out fcb_fn1 by filling it with spaces */
     for (i = 0; i < 11; i++) glob_sdaptr->fcb_fn1[i] = ' ';
 
-    /* copy 'path' into fcb_name using the fcb syntax ("FILE    TXT") */
     for (i = 0; *path != 0; path++) {
       if (*path == '.') {
         i = 8;
@@ -983,41 +776,33 @@ void __interrupt __far inthandler(union INTPACK r) {
     }
   }
 
-  /* copy interrupt registers into glob_intregs so the int handler can access them without using any stack */
+  /* process2f runs on VIRSF's own stack (SS = DS) */
   copybytes(&glob_intregs, &r, sizeof(union INTPACK));
-  /* set stack to my custom memory */
   _asm {
-    cli /* make sure to disable interrupts, so nobody gets in the way while I'm fiddling with the stack */
+    cli
     mov glob_oldstack_seg, SS
     mov glob_oldstack_off, SP
-    /* set SS to DS */
     mov ax, ds
     mov ss, ax
-    /* set SP to the end of my DATASEGSZ (-2) */
     mov sp, DATASEGSZ-2
     sti
   }
-  /* call the actual INT 2F processing function */
   process2f();
-  /* switch stack back */
   _asm {
     cli
     mov SS, glob_oldstack_seg
     mov SP, glob_oldstack_off
     sti
   }
-  /* copy all registers back so watcom will set them as required 'for real' */
   copybytes(&r, &glob_intregs, sizeof(union INTPACK));
   return;
 
-  /* hand control to the previous INT 2F handler */
   CHAINTOPREVHANDLER:
   _mvchain_intr(MK_FP(glob_data.prev_2f_handler_seg, glob_data.prev_2f_handler_off));
 }
 
 
-/* sends a query without arguments to the host and returns the AX it answers, or 0xFFFF. Call it on VIRSF's
- * own stack (SS = DS), like process2f: sendquery takes pointers to locals as near pointers into DS. */
+/* AX of an argument-less query in glob_hostax, or 0xFFFF. Call on VIRSF's stack (SS = DS): near pointers. */
 static unsigned short glob_hostax;
 static void askhost(unsigned char query) {
   unsigned char *answer;
@@ -1026,12 +811,9 @@ static void askhost(unsigned char query) {
   if (sendquery(query, 0, 0, &answer, &ax) != 0xFFFFu) glob_hostax = *ax;
 }
 
-/* this function is hooked on INT 28h, which DOS calls while it waits for a key (at the prompt, in programs
- * that read the keyboard through DOS). Once a second it asks the host whether it wants the VM shut down
- * ('virarthctl shutdown', the GUI) when Windows isn't running. If so, DOS writes its buffers and SMARTDRV its
- * cache, VIRSF tells the host, which powers the VM off, and the CPU waits for that here. */
+/* INT 28h (DOS idle): once a second, outside Windows, asks the host whether to shut the VM down */
 void __interrupt __far int28handler(union INTPACK r) {
-  /* the same patched "mov ax, <DS>" as inthandler (updatetsrds patches both) */
+  /* patched by updatetsrds like inthandler */
   _asm {
     jmp SKIPTSRSIG28
     TSRSIG28 DB 'M','V','e','t'
@@ -1046,7 +828,7 @@ void __interrupt __far int28handler(union INTPACK r) {
       ((unsigned short)(*(unsigned short far *)MK_FP(0x40, 0x6C) - glob_lastpoll) >= 18)) {
     glob_in28 = 1;
     glob_lastpoll = *(unsigned short far *)MK_FP(0x40, 0x6C);
-    /* on my own stack: nothing in between may touch this function's locals (they are on the old one) */
+    /* own stack: no locals may be touched until it is switched back */
     _asm {
       cli
       mov glob_old28_seg, SS
@@ -1065,9 +847,9 @@ void __interrupt __far int28handler(union INTPACK r) {
     }
     if (glob_hostax == 1) {
       _asm {
-        mov ah, 0Dh     /* DOS 1+ - DISK RESET: writes DOS' dirty buffers */
+        mov ah, 0Dh     /* disk reset: flush DOS buffers */
         int 21h
-        mov ax, 4A10h   /* SMARTDRV 4.0+ - COMMIT CACHE (nothing happens without SMARTDRV) */
+        mov ax, 4A10h   /* SMARTDRV commit cache */
         mov bx, 1
         int 2Fh
       }
@@ -1081,7 +863,6 @@ void __interrupt __far int28handler(union INTPACK r) {
         sti
       }
       askhost(AL_BYE);
-      /* the host powers the VM off now */
       for (;;) {
         _asm {
           sti
@@ -1096,15 +877,10 @@ void __interrupt __far int28handler(union INTPACK r) {
 }
 
 
-/*********************** HERE ENDS THE RESIDENT PART ***********************/
-
 #pragma code_seg("_TEXT", "CODE");
 
-/* this function obviously does nothing - but I need it because it is a
- * 'low-water' mark for the end of my resident code (so I know how much memory
- * exactly I can trim when going TSR) */
+/* marks the end of the resident code */
 void begtextend(void) {
 }
 
-/* the transient part: installing and unloading */
 #include "install.c"

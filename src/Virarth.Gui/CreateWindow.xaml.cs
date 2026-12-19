@@ -6,20 +6,13 @@ using Microsoft.Win32;
 
 namespace Virarth.Gui;
 
-/// <summary>
-/// The new-VM wizard: the OS (cards), the install media (pick or drop an ISO / floppy image), name and hardware
-/// (sliders with each OS's limits), then a summary. Creates the VM with VmOps.Create; MainWindow starts it.
-/// </summary>
 public partial class CreateWindow : Window
 {
     public VmConfig? Created { get; private set; }
     public bool StartNow { get; private set; }
-    /// <summary>Open the usual VM settings right after creating (before starting, when both are asked for).</summary>
     public bool OpenSettings { get; private set; }
-    /// <summary>Where the first boot starts: "floppy" when an install floppy was given, else "cd".</summary>
     public string Boot { get; private set; } = "disk";
 
-    /// <summary>An OS card: the preset plus what the card says about it.</summary>
     public sealed record OsCard(Preset Preset, string Family, string Year, string Title, string Tagline);
 
     public sealed record StepItem(int Number, string Title, string State);
@@ -29,14 +22,15 @@ public partial class CreateWindow : Window
         new(Presets.Find("win31")!, "MS-DOS", "1992", GuiText.OsName("win31"), "MS-DOS と一緒に。フロッピーから入れます"),
         new(Presets.Find("win95")!, "Windows 9x", "1995", GuiText.OsName("win95"), "OSR2 がおすすめ"),
         new(Presets.Find("win98")!, "Windows 9x", "1999", GuiText.OsName("win98"), "9x の定番。ゲームにも"),
-        new(Presets.Find("winme")!, "Windows 9x", "2000", GuiText.OsName("winme"), "⚠ β 1.0 では非推奨（2.0 で対応予定）"),
+        new(Presets.Find("winme")!, "Windows 9x", "2000", GuiText.OsName("winme"), "9x の最後の版"),
         new(Presets.Find("nt4")!, "Windows NT", "1996", GuiText.OsName("nt4"), "NT 系のはじまり"),
         new(Presets.Find("win2000")!, "Windows NT", "2000", GuiText.OsName("win2000"), "安定の NT 系。USB マウスで快適"),
+        new(Presets.Find("winxp")!, "Windows NT", "2001", GuiText.OsName("winxp"), "試験的（2.0 で対応中）"),
     ];
 
     static readonly string[] StepTitles = ["OS", "インストールに使うもの", "名前とハードウェア", "確認"];
     static readonly int[] RamSteps = [16, 32, 64, 128, 256, 384, 512, 768, 1024, 2048];
-    static readonly string[] DiskSteps = ["500M", "1G", "2G", "4G", "8G", "16G", "32G", "64G", "128G"];
+    static readonly string[] DiskSteps = ["500M", "1G", "2G", "4G", "8G", "16G", "32G", "40G", "64G", "128G"];
 
     int _page;
     string? _iso, _floppy;
@@ -45,6 +39,8 @@ public partial class CreateWindow : Window
     public CreateWindow()
     {
         InitializeComponent();
+        StartBox.Checked += (_, _) => SettingsBox.IsChecked = false;
+        SettingsBox.Checked += (_, _) => StartBox.IsChecked = false;
         OsList.ItemsSource = Cards;
         OsList.SelectedItem = Cards.First(c => c.Preset.Id == "win98");
         RamSlider.Maximum = RamSteps.Length - 1;
@@ -56,7 +52,6 @@ public partial class CreateWindow : Window
     int Ram => RamSteps[(int)RamSlider.Value];
     string Disk => DiskSteps[(int)DiskSlider.Value];
 
-    // ---- pages ----
 
     void ShowPage(int page)
     {
@@ -89,7 +84,6 @@ public partial class CreateWindow : Window
         else Create();
     }
 
-    // ---- 1. OS ----
 
     void OsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -100,7 +94,6 @@ public partial class CreateWindow : Window
             : "Windows の機能「Windows ハイパーバイザー プラットフォーム」がオフなので、エミュレーションで動きます。オンにすれば、設定の「速さ」で仮想化（WHPX）を選べます。";
         OsNotes.Text = string.Join("\n", p.GuiNotes.Append(accelNote).OfType<string>().Select(n => "・" + n));
 
-        // The OS's recommended hardware (the user can change it on page 3).
         RamSlider.Value = Nearest(RamSteps, p.RamMb);
         DiskSlider.Value = Math.Max(0, Array.IndexOf(DiskSteps, p.DiskSize));
         CpuBox.Items.Clear();
@@ -109,7 +102,7 @@ public partial class CreateWindow : Window
             {
                 Tag = c.Id,
                 Content = (c.Features == "—" ? c.Name : $"{c.Name}（{c.Features}）") + (c.Id == p.Cpu ? " — おすすめ" : ""),
-                IsEnabled = c.Generation >= CpuModels.MinGeneration(p.Id),   // too old for this Windows
+                IsEnabled = c.Generation >= CpuModels.MinGeneration(p.Id),
             });
         CpuBox.SelectedValue = p.Cpu;
         AccelHint.Text = accelNote ?? "エミュレーション（CPU も含めてまるごと再現）で動きます。古いソフトに合わせた当時並の速さにもできます（設定の「速さ」）。";
@@ -124,7 +117,6 @@ public partial class CreateWindow : Window
     static int Nearest(int[] steps, int value) =>
         Array.IndexOf(steps, steps.MinBy(s => Math.Abs(s - value)));
 
-    // Suggest a free name like win98, win98-2, ...
     static string FreeName(string id)
     {
         var name = id;
@@ -134,7 +126,6 @@ public partial class CreateWindow : Window
 
     bool OnWhpx => Preset.Accel == "whpx" && VmOps.WhpxAvailable();
 
-    // ---- 2. install media ----
 
     void UpdateMedia()
     {
@@ -150,8 +141,8 @@ public partial class CreateWindow : Window
         FloppyClear.Visibility = _floppy is null ? Visibility.Collapsed : Visibility.Visible;
         BootText.Text = BootFrom() switch
         {
-            "floppy" => "💾 フロッピーから起動します" + (_iso is not null ? "（CD も入れておきます）。" : "。"),
-            "cd" => "💿 CD から起動して、インストールを始めます。",
+            "floppy" => "フロッピーから起動します" + (_iso is not null ? "（CD も入れておきます）。" : "。"),
+            "cd" => "CD から起動して、インストールを始めます。",
             _ => "何も入れていません。空の仮想マシンだけを作ります（あとから CD やフロッピーを入れて起動できます）。",
         };
     }
@@ -160,7 +151,7 @@ public partial class CreateWindow : Window
 
     void BrowseIso_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFileDialog { Filter = "CD イメージ (*.iso)|*.iso|すべてのファイル|*.*", Title = "インストール CD" };
+        var dlg = new OpenFileDialog { Filter = "CD イメージ (*.iso;*.cue;*.bin)|*.iso;*.cue;*.bin|すべてのファイル|*.*", Title = "インストール CD" };
         if (dlg.ShowDialog(this) == true) { _iso = dlg.FileName; UpdateMedia(); }
     }
 
@@ -204,7 +195,6 @@ public partial class CreateWindow : Window
         if (DroppedFile(e) is { } f) { _floppy = f; UpdateMedia(); }
     }
 
-    // ---- 3. name and hardware ----
 
     void NameBox_TextChanged(object sender, TextChangedEventArgs e)
     {
@@ -252,7 +242,6 @@ public partial class CreateWindow : Window
         DiskHint.Foreground = warn is not null ? (Brush)FindResource("WarnBrush") : (Brush)FindResource("Muted");
     }
 
-    // ---- 4. summary ----
 
     void UpdateSummary()
     {
@@ -274,7 +263,7 @@ public partial class CreateWindow : Window
         var boot = BootFrom();
         var canStart = boot != "disk";
         StartBox.IsEnabled = canStart;
-        StartBox.IsChecked = canStart;
+        StartBox.IsChecked = canStart && SettingsBox.IsChecked != true;
         StartText.Text = boot switch
         {
             "floppy" => "作成したら、すぐフロッピーから起動してインストールを始める",
@@ -293,7 +282,7 @@ public partial class CreateWindow : Window
         try
         {
             var (preset, ram, disk, cpu) = (Preset, Ram, Disk, CpuBox.SelectedValue as string);
-            var vm = await Task.Run(() => VmOps.Create(name, preset, ram, disk, cpu: cpu));   // off the UI thread
+            var vm = await Task.Run(() => VmOps.Create(name, preset, ram, disk, cpu: cpu));
             vm.Cd = iso;
             vm.Floppy = floppy;
             VmStore.Save(vm);

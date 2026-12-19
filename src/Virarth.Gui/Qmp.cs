@@ -5,12 +5,7 @@ using System.Text.Json.Nodes;
 
 namespace Virarth.Gui;
 
-/// <summary>
-/// A connection to a running VM's QMP monitor (port published by 'virarthctl start'). The GUI sends the
-/// VM's mouse and keyboard through it instead of letting QEMU's window take input (see ConsoleHost).
-/// Input events are fire-and-forget; replies are read and dropped on a background thread, except those of
-/// the queries below, which carry an id.
-/// </summary>
+/// <summary>QMP connection to a running VM. Input is fire-and-forget; only queries carry an id.</summary>
 public sealed class QmpClient : IDisposable
 {
     readonly TcpClient _tcp;
@@ -32,7 +27,6 @@ public sealed class QmpClient : IDisposable
         new Thread(() => ReadLoop(reader)) { IsBackground = true, Name = "qmp" }.Start();
     }
 
-    /// <summary>Connects to the VM's QMP monitor, or returns null if it isn't running (yet).</summary>
     public static QmpClient? TryConnect(string vmName)
     {
         try
@@ -51,7 +45,6 @@ public sealed class QmpClient : IDisposable
         {
             while (reader.ReadLine() is { } line)
             {
-                // Every input event gets an empty reply too; only the queries carry an id.
                 var node = JsonNode.Parse(line);
                 if (node?["id"]?.GetValue<string>() is not { } id) continue;
                 TaskCompletionSource<JsonNode?>? tcs;
@@ -67,7 +60,6 @@ public sealed class QmpClient : IDisposable
         }
     }
 
-    /// <summary>Runs one query (one of each id at a time); null on an error, a timeout or a lost connection.</summary>
     async Task<JsonNode?> QueryAsync(string id, string execute, string? arguments = null)
     {
         var tcs = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -87,17 +79,13 @@ public sealed class QmpClient : IDisposable
         }
     }
 
-    /// <summary>Is the guest's pointer absolute (vmmouse enabled by Virarth Tools)?</summary>
     public async Task<bool?> IsAbsoluteAsync()
     {
         if (await QueryAsync("mice", "query-mice") is not JsonArray mice) return null;
         return mice.Any(m => m?["current"]?.GetValue<bool>() == true && m["absolute"]?.GetValue<bool>() == true);
     }
 
-    /// <summary>
-    /// The guest's screen resolution. QMP has no query for it, so this takes a screendump (a PPM file, a
-    /// couple of MB) and reads the size from its header.
-    /// </summary>
+    /// <summary>QMP has no resolution query, so this reads a screendump's PPM header.</summary>
     public async Task<(int W, int H)?> ScreenSizeAsync(string file)
     {
         if (await QueryAsync("screen", "screendump", "{\"filename\":" + JsonSerializer.Serialize(file) + "}") is null)
@@ -115,9 +103,61 @@ public sealed class QmpClient : IDisposable
         catch (IOException) { return null; }
     }
 
-    // ---- input (QMP input-send-event) ----
+    /// <summary>query-blockstats per drive id (e.g. ide0-hd0): reads and writes, for the access lamps.</summary>
+    public async Task<Dictionary<string, (long Read, long Write)>?> BlockOpsAsync()
+    {
+        if (await QueryAsync("blockstats", "query-blockstats") is not JsonArray stats) return null;
+        var ops = new Dictionary<string, (long, long)>();
+        foreach (var s in stats)
+            if (s?["device"]?.GetValue<string>() is { Length: > 0 } dev && s["stats"] is { } st)
+                ops[dev] = (st["rd_operations"]?.GetValue<long>() ?? 0, st["wr_operations"]?.GetValue<long>() ?? 0);
+        return ops;
+    }
 
-    /// <summary>Absolute pointer position, x and y in 0..1 of the guest screen.</summary>
+    /// <summary>Drive ids (ide1-cd0, floppy0, ...) that have a medium in.</summary>
+    public async Task<HashSet<string>?> MediaAsync()
+    {
+        if (await QueryAsync("media", "query-block") is not JsonArray blocks) return null;
+        return [.. blocks.Where(b => b?["inserted"] is not null).Select(b => b!["device"]?.GetValue<string>() ?? "")];
+    }
+
+    /// <summary>Bytes each adapter received and sent and whether its cable is in, in order (Virarth's QEMU adds them to
+    /// "info network").</summary>
+    public async Task<List<(long Rx, long Tx, bool Link)>?> NicBytesAsync()
+    {
+        if (await QueryAsync("nicstats", "human-monitor-command", "{\"command-line\":\"info network\"}") is not { } r) return null;
+        var list = new List<(long, long, bool)>();
+        foreach (var line in r.GetValue<string>().Split('\n'))
+        {
+            if (line.Length == 0 || char.IsWhiteSpace(line[0]) || !line.Contains("type=nic")) continue;
+            list.Add((Field(line, "virarth-rx="), Field(line, "virarth-tx="), !line.Contains("virarth-link=0")));
+        }
+        return list;
+
+        static long Field(string line, string key)
+        {
+            var i = line.IndexOf(key, StringComparison.Ordinal);
+            if (i < 0) return 0;
+            i += key.Length;
+            var j = i;
+            while (j < line.Length && char.IsAsciiDigit(line[j])) j++;
+            return long.TryParse(line.AsSpan(i, j - i), out var v) ? v : 0;
+        }
+    }
+
+    /// <summary>Adapter names in order (pcnet.0, ...) from "info network"; -nic netdevs have made-up names.</summary>
+    public async Task<List<string>?> NicNamesAsync()
+    {
+        if (await QueryAsync("nics", "human-monitor-command", "{\"command-line\":\"info network\"}") is not { } r) return null;
+        return [.. r.GetValue<string>().Split('\n')
+            .Where(l => l.Length > 0 && !char.IsWhiteSpace(l[0]) && l.Contains("type=nic"))
+            .Select(l => l[..l.IndexOf(':')])];
+    }
+
+    public async Task<bool> SetLinkAsync(string nic, bool up) =>
+        await QueryAsync("link-" + nic, "set_link", "{\"name\":" + JsonSerializer.Serialize(nic) + ",\"up\":" + Bool(up) + "}") is not null;
+
+
     public void MoveAbsolute(double x, double y) => Events(
         Abs("x", (int)(Math.Clamp(x, 0, 1) * 0x7fff)), Abs("y", (int)(Math.Clamp(y, 0, 1) * 0x7fff)));
 
@@ -141,6 +181,10 @@ public sealed class QmpClient : IDisposable
 
     void Events(params string[] events) =>
         Send("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + string.Join(",", events) + "]}}");
+
+    /// <summary>Game controller to the guest's game port (id joy0); a VM without one answers with an ignored error.</summary>
+    public void GameportInput(bool on) =>
+        Send("{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine/peripheral/joy0\",\"property\":\"input\",\"value\":" + Bool(on) + "}}");
 
     public void Dispose() => _tcp.Dispose();
 }

@@ -1,0 +1,84 @@
+--- a/src/apm.c
++++ b/src/apm.c
+@@ -92,12 +92,36 @@
+     u16 pm1a_cnt = GET_GLOBAL(acpi_pm1a_cnt);
+     if (pm1a_cnt)
+         outw(0x2000, pm1a_cnt);
++    // Virarth: without ACPI (acpi=off: Windows 95) QEMU has no PIIX4 power management to write to, and Windows 95's
++    // APM power-off only halted here. Virarth gives those VMs an isa-debug-exit at 5F4h: this write ends QEMU
++    // with exit code (0x2a << 1) | 1 = 85, which Virarth takes as the guest powering off (Qemu.ApmPowerOffExit).
++    // Nothing answers the port in other VMs, so the write does nothing there.
++    outb(0x2a, 0x5f4);
+ 
+     irq_disable();
+     for (;;)
+         hlt();
+ }
+ 
++// Virarth: the resume event that Get PM Event reports after a standby or suspend, kept in a CMOS byte nobody
++// else uses (the F segment is read-only by then, and the OS may call from 16-bit protected mode).
++// rtc_read/rtc_write aren't built for the 32-bit APM entry, hence these (same NMI-disable bit as theirs).
++#define CMOS_VIRARTH_APM_RESUME 0x7e
++
++static u8
++apm_cmos_read(void)
++{
++    outb(CMOS_VIRARTH_APM_RESUME | 0x80, 0x70);
++    return inb(0x71);
++}
++
++static void
++apm_cmos_write(u8 val)
++{
++    outb(CMOS_VIRARTH_APM_RESUME | 0x80, 0x70);
++    outb(val, 0x71);
++}
++
+ // APM Set Power State
+ static void
+ handle_155307(struct bregs *regs)
+@@ -109,9 +133,13 @@
+     switch (regs->cx) {
+     case 1:
+         dprintf(1, "APM standby request\n");
++        // Virarth: nothing stands by here (the Tools agent has the host save the VM before Windows gets this
++        // far). Windows 98 still waits for the BIOS to say it woke up, else its screen stays blank until a key.
++        apm_cmos_write(0x0b);   // System Standby Resume Notification
+         break;
+     case 2:
+         dprintf(1, "APM suspend request\n");
++        apm_cmos_write(0x03);   // Normal Resume System Notification
+         break;
+     case 3:
+         apm_shutdown();
+@@ -145,6 +173,14 @@
+ static void
+ handle_15530b(struct bregs *regs)
+ {
++    u8 resume = apm_cmos_read();
++    if (resume == 0x03 || resume == 0x0b) {
++        apm_cmos_write(0);
++        regs->bx = resume;
++        regs->cx = 0;
++        set_success(regs);
++        return;
++    }
+     set_code_invalid_silent(regs, RET_ENOEVENT);
+ }
+ 
+@@ -165,11 +201,14 @@
+ }
+ 
+ // APM Get Capabilities
++// Virarth: global standby (bit 0) and suspend (bit 1) are offered, so Windows 95/98 show "Suspend" / "Stand by".
++// Set Power State itself saves nothing: the Virarth Tools agent has the host save the VM (Virarth's standby) when
++// Windows tells programs it is suspending.
+ static void
+ handle_155310(struct bregs *regs)
+ {
+     regs->bl = 0;
+-    regs->cx = 0;
++    regs->cx = 0x0003;
+     set_success(regs);
+ }
+ 

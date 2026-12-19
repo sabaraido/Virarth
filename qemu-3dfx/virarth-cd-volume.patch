@@ -1,0 +1,181 @@
+Virarth: CD audio (the cue/CD-DA play of virarth-cue-cdda.patch, on its own voice) follows the sound card's mixer:
+the SB16's CD volume (36h/37h, SB Pro 28h) and master, or the AC97's CD volume (now kept instead of ignored) and
+master. Before, the CD Player's volume did nothing (seen on Windows 2000). Also the SB16's master, voice, MIDI and
+CD start at full: since virarth-sb16-volume.patch the mixer changes the sound, and QEMU's reset level 20h left
+MS-DOS programs that never set the mixer next to silent.
+Apply after virarth-sb16-volume.patch, virarth-ac97-volume.patch and virarth-cue-cdda.patch.
+
+--- a/include/qemu/audio.h
++++ b/include/qemu/audio.h
+@@ -131,6 +131,13 @@
+ void audio_be_set_volume_out(AudioBackend *be, SWVoiceOut *sw, Volume *vol);
+ void audio_be_set_volume_in(AudioBackend *be, SWVoiceIn *sw, Volume *vol);
+ 
++/*
++ * Virarth: the level CD audio (hw/ide/atapi.c, played on its own voice) gets from the sound card's mixer, its CD
++ * and master volumes, 0-255 per side (255 = full, the default while no sound card has set it). The SB16 and the
++ * AC97 set it; the CD drive reads it as it plays.
++ */
++extern uint8_t virarth_cd_mixer_l, virarth_cd_mixer_r;
++
+ static inline void
+ audio_be_set_volume_out_lr(AudioBackend *be, SWVoiceOut *sw,
+                            bool mut, uint8_t lvol, uint8_t rvol) {
+--- a/audio/audio.c
++++ b/audio/audio.c
+@@ -36,6 +36,8 @@
+ static AudiodevListHead default_audiodevs =
+     QSIMPLEQ_HEAD_INITIALIZER(default_audiodevs);
+ 
++uint8_t virarth_cd_mixer_l = 255, virarth_cd_mixer_r = 255;
++
+ static AudioBackendClass *audio_be_class_by_name(const char *name)
+ {
+     g_autofree char *tname = g_strconcat("audio-", name, NULL);
+--- a/hw/audio/sb16.c
++++ b/hw/audio/sb16.c
+@@ -249,6 +249,16 @@
+     audio_be_set_volume_out_lr(s->audio_be, s->voice, l == 0 && r == 0, l, r);
+ }
+ 
++/*
++ * Virarth: CD audio follows the mixer's CD volume (36h/37h, and the SB Pro 28h that sets them) and the master
++ * volume, as the CD drive's audio cable into the real card did.
++ */
++static void sb16_update_cd(SB16State *s)
++{
++    virarth_cd_mixer_l = sb16_level(s->mixer_regs[0x30], s->mixer_regs[0x36]);
++    virarth_cd_mixer_r = sb16_level(s->mixer_regs[0x31], s->mixer_regs[0x37]);
++}
++
+ static void continue_dma8 (SB16State *s)
+ {
+     if (s->freq > 0) {
+@@ -1142,6 +1152,16 @@
+     for (i = 0x30; i < 0x48; i++) {
+         s->mixer_regs[i] = 0x20;
+     }
++    /*
++     * Virarth: master, voice, MIDI and CD at full until the guest sets them. Since the mixer changes the sound,
++     * QEMU's 20h (level 4 of 31, about -54 dB for master and voice together) left MS-DOS programs that never
++     * touch the mixer next to silent.
++     */
++    for (i = 0x30; i < 0x38; i++) {
++        s->mixer_regs[i] = 0xf8;
++    }
++    s->mixer_regs[0x22] = s->mixer_regs[0x04] = s->mixer_regs[0x26] = s->mixer_regs[0x28] = 0xff;
++    sb16_update_cd(s);
+ }
+ 
+ static void mixer_write_indexb(void *opaque, uint32_t nport, uint32_t val)
+@@ -1216,11 +1236,16 @@
+         s->mixer_regs[0x33] = ((val & 0x0f) << 4) | 0x08;
+         sb16_update_volume(s);
+         break;
++    case 0x28:      /* SB Pro CD: sets 36h/37h */
++        s->mixer_regs[0x36] = (val & 0xf0) | 0x08;
++        s->mixer_regs[0x37] = ((val & 0x0f) << 4) | 0x08;
++        break;
+     case 0x00:
+     case 0x30: case 0x31: case 0x32: case 0x33:
+         sb16_update_volume(s);
+         break;
+     }
++    sb16_update_cd(s);
+ }
+ 
+ static uint32_t mixer_read(void *opaque, uint32_t nport)
+@@ -1408,6 +1433,7 @@
+     if (s->out_data_len < 0 || s->out_data_len > (int)sizeof(s->out_data)) {
+         return -1;
+     }
++    sb16_update_cd(s);      /* Virarth: CD audio's level after a resume */
+     if (s->voice) {
+         audio_be_close_out(s->audio_be, s->voice);
+         s->voice = NULL;
+--- a/hw/audio/ac97.c
++++ b/hw/audio/ac97.c
+@@ -419,6 +419,28 @@
+     return lin > 255.0 ? 255 : (uint8_t)(lin + 0.5);
+ }
+ 
++/*
++ * Virarth: CD audio (hw/ide/atapi.c) follows the CD volume register (now kept instead of ignored) and the master
++ * volume, once the guest has set either after a reset; until then it plays at full, as before (a guest without an
++ * AC97 driver leaves the master muted).
++ */
++static bool ac97_cd_follow;
++
++static void update_cd_volume(AC97LinkState *s)
++{
++    uint16_t m = mixer_load(s, AC97_Master_Volume_Mute);
++    uint16_t c = mixer_load(s, AC97_CD_Volume_Mute);
++
++    if (!ac97_cd_follow) {
++        virarth_cd_mixer_l = virarth_cd_mixer_r = 255;
++    } else if (((m | c) >> MUTE_SHIFT) & 1) {
++        virarth_cd_mixer_l = virarth_cd_mixer_r = 0;
++    } else {
++        virarth_cd_mixer_l = ac97_level((m >> 8) & 0x3f, (c >> 8) & 0x1f);
++        virarth_cd_mixer_r = ac97_level(m & 0x3f, c & 0x1f);
++    }
++}
++
+ static void update_combined_volume_out(AC97LinkState *s)
+ {
+     uint8_t lvol, rvol;
+@@ -433,6 +455,7 @@
+     rvol = ac97_level(m & 0x3f, p & 0x1f);
+ 
+     audio_be_set_volume_out_lr(s->audio_be, s->voice_po, mute, lvol, rvol);
++    update_cd_volume(s);
+ }
+ 
+ static void update_volume_in(AC97LinkState *s)
+@@ -512,6 +535,7 @@
+     mixer_store(s, AC97_MIC_ADC_Rate, 0xbb80);
+ 
+     record_select(s, 0);
++    ac97_cd_follow = false;
+     set_volume(s, AC97_Master_Volume_Mute, 0x8000);
+     set_volume(s, AC97_PCM_Out_Volume_Mute, 0x8808);
+     set_volume(s, AC97_Record_Gain_Mute, 0x8808);
+@@ -574,8 +598,16 @@
+     case AC97_PCM_Out_Volume_Mute:
+     case AC97_Master_Volume_Mute:
+     case AC97_Record_Gain_Mute:
++        if (addr == AC97_Master_Volume_Mute) {
++            ac97_cd_follow = true;
++        }
+         set_volume(s, addr, val);
+         break;
++    case AC97_CD_Volume_Mute:
++        ac97_cd_follow = true;
++        mixer_store(s, addr, val & 0x9f1f);
++        update_cd_volume(s);
++        break;
+     case AC97_Record_Select:
+         record_select(s, val);
+         break;
+@@ -637,7 +669,6 @@
+     case AC97_Phone_Volume_Mute:
+     case AC97_Mic_Volume_Mute:
+     case AC97_Line_In_Volume_Mute:
+-    case AC97_CD_Volume_Mute:
+     case AC97_Video_Volume_Mute:
+     case AC97_Aux_Volume_Mute:
+     case AC97_Record_Gain_Mic_Mute:
+--- a/hw/ide/atapi.c
++++ b/hw/ide/atapi.c
+@@ -1146,6 +1146,11 @@
+ {
+     IDEState *s = opaque;
+ 
++    /* Virarth: at the level the sound card's mixer gives CD audio (its CD and master volumes) */
++    audio_be_set_volume_out_lr(s->cdda_be, s->cdda_voice,
++                               virarth_cd_mixer_l == 0 && virarth_cd_mixer_r == 0,
++                               virarth_cd_mixer_l, virarth_cd_mixer_r);
++
+     while (avail > 0 && s->cdda_status == CDDA_PLAYING) {
+         size_t n;
+ 

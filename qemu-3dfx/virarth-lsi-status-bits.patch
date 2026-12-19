@@ -1,0 +1,40 @@
+--- a/hw/scsi/lsi53c895a.c
++++ b/hw/scsi/lsi53c895a.c
+@@ -1722,7 +1722,12 @@
+         break;
+     CASE_GET_REG32(dsa, 0x10)
+     case 0x14: /* ISTAT0 */
+-        ret = s->istat0;
++        /*
++         * Virarth: CON (bit 3) reads 1 while the chip is connected to a target (QEMU keeps that in SCNTL1 CON).
++         * Windows Me's Symbios driver reads it on a phase mismatch: with CON 0 it took the target for gone and
++         * reset the SCSI bus instead of going on to the status phase.
++         */
++        ret = s->istat0 | (s->scntl1 & LSI_SCNTL1_CON ? LSI_ISTAT0_CON : 0);
+         break;
+     case 0x15: /* ISTAT1 */
+         ret = s->istat1;
+@@ -1998,7 +2003,12 @@
+         s->ctest2 = val & LSI_CTEST2_PCICIE;
+         break;
+     case 0x1b: /* CTEST3 */
+-        s->ctest3 = val & 0x0f;
++        /*
++         * Virarth: FLF (bit 3) and CLF (bit 2) flush/clear the DMA FIFO and read back 0 once done. There is no FIFO
++         * here, so they are done at once. Windows Me's Symbios driver sets CLF after a phase mismatch and waits for it
++         * to clear; when it stayed set, the driver reset the chip.
++         */
++        s->ctest3 = val & 0x03;
+         break;
+     CASE_SET_REG32(temp, 0x1c)
+     case 0x21: /* CTEST4 */
+@@ -2104,7 +2114,8 @@
+             qemu_log_mask(LOG_UNIMP,
+                           "lsi_scsi: SCSI FIFO test mode not implemented\n");
+         }
+-        s->stest3 = val;
++        /* Virarth: CSF (bit 1, clear SCSI FIFO) is done at once and reads back 0, as CLF in CTEST3. */
++        s->stest3 = val & ~0x02;
+         break;
+     case 0x56: /* CCNTL0 */
+         s->ccntl0 = val;

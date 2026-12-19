@@ -1,0 +1,102 @@
+Virarth: the SB16 mixer's master and voice volumes (registers 30h-33h, and the SB Pro 22h/04h that set them) now
+change the sound; QEMU kept them but always played at full volume, so no guest volume control did anything.
+Apply after virarth-sb16-idle.patch.
+
+--- a/hw/audio/sb16.c
++++ b/hw/audio/sb16.c
+@@ -216,6 +216,39 @@
+ #define DMA8_AUTO 1
+ #define DMA8_HIGH 2
+ 
++
++/*
++ * Virarth: the mixer's master and voice volumes (what Windows' volume control sets) now change the sound; QEMU
++ * kept the registers but always played at full volume. SB16 registers 30h-33h hold 5-bit levels in 2 dB steps
++ * (31 = 0 dB); the SB Pro registers 22h (master) and 04h (voice), 4 bits per side, set the same levels as on the
++ * real card. The two attenuations add up and go to the audio backend as a linear volume.
++ */
++static uint8_t sb16_level(int master, int voice)
++{
++    static const uint8_t lin[63] = {
++        255, 203, 161, 128, 102, 81, 64, 51, 40, 32, 26, 20, 16, 13, 10, 8, 6, 5, 4, 3, 3,
++        2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
++    };
++    int steps = (31 - (master >> 3)) + (31 - (voice >> 3));
++    if ((master >> 3) == 0 || (voice >> 3) == 0) {
++        return 0;
++    }
++    return lin[steps > 62 ? 62 : steps];
++}
++
++static void sb16_update_volume(SB16State *s)
++{
++    uint8_t l, r;
++
++    if (!s->voice) {
++        return;
++    }
++    l = sb16_level(s->mixer_regs[0x30], s->mixer_regs[0x32]);
++    r = sb16_level(s->mixer_regs[0x31], s->mixer_regs[0x33]);
++    audio_be_set_volume_out_lr(s->audio_be, s->voice, l == 0 && r == 0, l, r);
++}
++
+ static void continue_dma8 (SB16State *s)
+ {
+     if (s->freq > 0) {
+@@ -236,6 +269,7 @@
+             SB_audio_callback,
+             &as
+             );
++        sb16_update_volume(s);
+     }
+ 
+     control (s, 1);
+@@ -399,6 +433,7 @@
+             SB_audio_callback,
+             &as
+             );
++        sb16_update_volume(s);
+     }
+ 
+     control (s, 1);
+@@ -900,6 +935,7 @@
+         SB_audio_callback,
+         &as
+         );
++    sb16_update_volume(s);
+ 
+     /* Not sure about that... */
+     /* audio_be_set_active_out (s->voice, 1); */
+@@ -1168,6 +1204,23 @@
+     }
+ 
+     s->mixer_regs[s->mixer_nreg] = val;
++
++    switch (s->mixer_nreg) {
++    case 0x22:      /* SB Pro master, as on the SB16: sets 30h/31h */
++        s->mixer_regs[0x30] = (val & 0xf0) | 0x08;
++        s->mixer_regs[0x31] = ((val & 0x0f) << 4) | 0x08;
++        sb16_update_volume(s);
++        break;
++    case 0x04:      /* SB Pro voice: sets 32h/33h */
++        s->mixer_regs[0x32] = (val & 0xf0) | 0x08;
++        s->mixer_regs[0x33] = ((val & 0x0f) << 4) | 0x08;
++        sb16_update_volume(s);
++        break;
++    case 0x00:
++    case 0x30: case 0x31: case 0x32: case 0x33:
++        sb16_update_volume(s);
++        break;
++    }
+ }
+ 
+ static uint32_t mixer_read(void *opaque, uint32_t nport)
+@@ -1379,6 +1432,7 @@
+                 SB_audio_callback,
+                 &as
+                 );
++            sb16_update_volume(s);
+         }
+ 
+         control (s, 1);

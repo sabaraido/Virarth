@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Turns what the guest printed (PostScript, ESC/P, plain text) into PDF, without Ghostscript.
+       Plain .NET (no Windows APIs), so it can go along to the macOS port. -->
+  <PropertyGroup>
+    <Version>2.0.0</Version>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Virarth.Print</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Data\Adobe-Japan1-Unicode.bin" LogicalName="Virarth.Print.Data.Adobe-Japan1-Unicode.bin" />
+  </ItemGroup>
+
+</Project>

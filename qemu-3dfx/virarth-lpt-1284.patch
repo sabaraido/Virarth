@@ -1,0 +1,166 @@
+--- a/hw/char/parallel.c
++++ b/hw/char/parallel.c
+@@ -82,6 +82,110 @@
+         qemu_irq_lower(s->irq);
+ }
+ 
++/*
++ * Virarth: IEEE 1284 negotiation and nibble mode for the device ID (software mode only). Windows 95 and later ask
++ * a printer for its "MFG:...;MDL:...;" string this way to find its driver. Signals as the guest sees them in the
++ * registers: control bit 3 set = nSelectIn low (compatibility), clear = 1284 active; bit 1 set = nAutoFd low
++ * (HostBusy low: ready for a nibble); status bits nFault (3), Select (4), PError (5), Busy (7, inverted) carry
++ * the nibble and nAck (6) strobes it.
++ */
++static uint32_t p1284_len(ParallelState *s)
++{
++    return 2 + (s->devid ? strlen(s->devid) : 0);
++}
++
++static uint8_t p1284_byte(ParallelState *s, uint32_t i)
++{
++    uint32_t len = p1284_len(s);
++    if (i == 0) {
++        return len >> 8;
++    }
++    if (i == 1) {
++        return len & 0xff;
++    }
++    return s->devid[i - 2];
++}
++
++/* Status when the reply is between nibbles: nAck high, data still to come = nFault low and PError low;
++ * all sent = nFault high and PError high (end of data). Busy line low. */
++static void p1284_idle_status(ParallelState *s)
++{
++    bool more = s->p1284 == 2 && s->p1284_pos < 2 * p1284_len(s);
++    s->status = PARA_STS_ACK | PARA_STS_BUSY | PARA_STS_ONLINE | PARA_STS_TMOUT;
++    if (!more) {
++        s->status |= PARA_STS_ERROR | PARA_STS_PAPER;
++    }
++}
++
++/* Returns true when the control write was a 1284 step (and the old behaviour must be skipped). */
++static bool p1284_control(ParallelState *s, uint8_t val)
++{
++    if (!s->devid || !s->devid[0]) {
++        return false;
++    }
++    if ((val & PARA_CTR_INIT) == 0 || (val & PARA_CTR_SELECT)) {
++        /* reset, or nSelectIn low again: back to compatibility mode */
++        if (s->p1284) {
++            s->p1284 = 0;
++            s->status = PARA_STS_BUSY | PARA_STS_ACK | PARA_STS_ONLINE | PARA_STS_ERROR | PARA_STS_TMOUT;
++        }
++        return false;
++    }
++    switch (s->p1284) {
++    case 0:
++        if (val & PARA_CTR_AUTOLF) {
++            /* event 1: nSelectIn high, nAutoFd low, extensibility byte on the data lines;
++             * event 2: nAck low, PError high, nFault high, Select high */
++            s->p1284 = 1;
++            s->p1284_ext = s->dataw;
++            s->status = PARA_STS_BUSY | PARA_STS_PAPER | PARA_STS_ONLINE | PARA_STS_ERROR | PARA_STS_TMOUT;
++        }
++        return true;
++    case 1:
++        if (!(val & PARA_CTR_AUTOLF)) {
++            /* event 4 (nAutoFd high, after the strobe): events 5/6. Device ID in nibble mode (04h) is supported
++             * (XFlag = Select high, data available); plain nibble mode (00h) is supported with no data (XFlag
++             * low for nibble mode); anything else (ECP, EPP, byte mode) is refused (XFlag low). */
++            s->p1284_pos = 0;
++            if (s->p1284_ext == 0x04) {
++                s->p1284 = 2;
++                p1284_idle_status(s);
++            } else {
++                s->p1284 = 3;
++                p1284_idle_status(s);
++                s->status &= ~PARA_STS_ONLINE;
++            }
++        }
++        return true;
++    default:
++        if (val & PARA_CTR_AUTOLF) {
++            if (!(s->control & PARA_CTR_AUTOLF) && s->p1284 == 2 && s->p1284_pos < 2 * p1284_len(s)) {
++                /* HostBusy low: the next nibble on nFault, Select, PError, Busy, then nAck low */
++                uint8_t b = p1284_byte(s, s->p1284_pos >> 1);
++                uint8_t n = (s->p1284_pos & 1) ? b >> 4 : b & 0x0f;
++                s->status = PARA_STS_TMOUT;
++                if (n & 1) {
++                    s->status |= PARA_STS_ERROR;
++                }
++                if (n & 2) {
++                    s->status |= PARA_STS_ONLINE;
++                }
++                if (n & 4) {
++                    s->status |= PARA_STS_PAPER;
++                }
++                if (!(n & 8)) {
++                    s->status |= PARA_STS_BUSY;   /* register bit 7 is the inverted Busy line */
++                }
++                s->p1284_pos++;
++            }
++        } else if (s->control & PARA_CTR_AUTOLF) {
++            /* HostBusy high: nibble taken, nAck high */
++            p1284_idle_status(s);
++        }
++        return true;
++    }
++}
++
+ static void
+ parallel_ioport_write_sw(void *opaque, uint32_t addr, uint32_t val)
+ {
+@@ -96,6 +200,10 @@
+         break;
+     case PARA_REG_CTR:
+         val |= 0xc0;
++        if (p1284_control(s, val)) {
++            s->control = val;
++            break;
++        }
+         if ((val & PARA_CTR_INIT) == 0 ) {
+             s->status = PARA_STS_BUSY;
+             s->status |= PARA_STS_ACK;
+@@ -264,7 +372,9 @@
+     case PARA_REG_STS:
+         ret = s->status;
+         s->irq_pending = 0;
+-        if ((s->status & PARA_STS_BUSY) == 0 && (s->control & PARA_CTR_STROBE) == 0) {
++        if (s->p1284) {
++            /* 1284 mode: the status lines hold what p1284_control put there */
++        } else if ((s->status & PARA_STS_BUSY) == 0 && (s->control & PARA_CTR_STROBE) == 0) {
+             /* XXX Fixme: wait 5 microseconds */
+             if (s->status & PARA_STS_ACK)
+                 s->status &= ~PARA_STS_ACK;
+@@ -446,6 +556,7 @@
+     s->hw_driver = 0;
+     s->epp_timeout = 0;
+     s->last_read_offset = ~0U;
++    s->p1284 = 0;
+ }
+ 
+ static const int isa_parallel_io[MAX_PARALLEL_PORTS] = { 0x378, 0x278, 0x3bc };
+@@ -608,6 +719,7 @@
+     DEFINE_PROP_UINT32("iobase", ISAParallelState, iobase,  -1),
+     DEFINE_PROP_UINT32("irq",   ISAParallelState, isairq,  7),
+     DEFINE_PROP_CHR("chardev",  ISAParallelState, state.chr),
++    DEFINE_PROP_STRING("devid", ISAParallelState, state.devid),
+ };
+ 
+ static void parallel_isa_class_initfn(ObjectClass *klass, const void *data)
+--- a/include/hw/char/parallel.h
++++ b/include/hw/char/parallel.h
+@@ -21,6 +21,12 @@
+     uint32_t last_read_offset; /* For debugging */
+     /* Memory-mapped interface */
+     int it_shift;
++    /* Virarth: an IEEE 1284 device ID ("MFG:...;MDL:...;"), sent in nibble mode when the guest asks for it, so
++     * Plug and Play finds the printer (property "devid"; empty = no answer, as before) */
++    char *devid;
++    int p1284;          /* 0 compatibility, 1 negotiating, 2 nibble mode (device ID), 3 nibble mode, no data */
++    uint8_t p1284_ext;  /* extensibility byte latched at negotiation */
++    uint32_t p1284_pos; /* next nibble of the reply (2 per byte) */
+ } ParallelState;
+ 
+ void parallel_hds_isa_init(ISABus *bus, int n);

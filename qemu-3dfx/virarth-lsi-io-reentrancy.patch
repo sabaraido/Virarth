@@ -1,0 +1,15 @@
+--- a/hw/scsi/lsi53c895a.c
++++ b/hw/scsi/lsi53c895a.c
+@@ -2378,6 +2378,12 @@
+      */
+     s->ram_io.disable_reentrancy_guard = true;
+     s->mmio_io.disable_reentrancy_guard = true;
++    /*
++     * Virarth: and the I/O BAR too. Windows 98's Symbios driver (symc8xx.mpd) has its SCRIPTS move a mailbox into
++     * the chip's own DSA register through PCI I/O space (lsi-pci-io); blocked, DSA stayed 0, the driver timed out and
++     * Windows showed code 10. lsi_execute_script's own nesting limit still stops a script that calls itself forever.
++     */
++    s->io_io.disable_reentrancy_guard = true;
+ 
+     address_space_init(&s->pci_io_as, pci_address_space_io(dev), "lsi-pci-io");
+     qdev_init_gpio_out(d, &s->ext_irq, 1);

@@ -1,0 +1,17 @@
+--- a/hw/input/hid.c
++++ b/hw/input/hid.c
+@@ -489,6 +489,14 @@
+     case HID_MOUSE:
+     case HID_TABLET:
+         memset(hs->ptr.queue, 0, sizeof(hs->ptr.queue));
++        /* Virarth: after a reset nothing in the guest reads this pointer until a driver polls it again, so give
++           input back to the other mice (PS/2) until then. Without this a USB tablet that a guest once used stayed
++           the current mouse across reboots, and Windows XP's GUI setup (no USB driver yet, after text-mode setup
++           had loaded one) got no mouse at all. hid_pointer_activate takes it back on the next poll. */
++        if (hs->ptr.mouse_grabbed) {
++            qemu_input_handler_deactivate(hs->s);
++            hs->ptr.mouse_grabbed = 0;
++        }
+         break;
+     }
+     hs->head = 0;

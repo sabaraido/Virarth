@@ -2,28 +2,7 @@
  * This file is part of VIRSF (Virarth's shared folder for DOS), based on EtherDFS' genmsg.c
  * (http://etherdfs.sourceforge.net, Copyright (C) 2017 Mateusz Viste, MIT license: see LICENSE.TXT).
  *
- * genmsg generates C files that contain assembly for outputting to screen every string that VIRSF might
- * need to output, so the strings land in the code segment instead of the TSR's data. It runs on the build
- * machine (build.ps1 compiles it as a Windows console program). Messages are plain ASCII, so they show on
- * any DOS, Japanese DOS/V included.
- *
- * The assembly part is based on this model:
- *
- *  push ds       ; save all to-be-modified registers on the stack
- *  push dx
- *  push ax
- *  call getip    ; skip the binary content below (it's my string!)
- *  S000 db 84,104,101,32,114,101,113,117,101,115,116,101,100,32,100,114
- *  S001 db 105,118,101,32,108,101,116,116,101,114,32,105,115,32,97,'$'
- * getip:
- *  pop dx        ; "read" the address following the CALL from the stack
- *  push cs       ; load DS with the value of CS (that's where my data is)
- *  pop ds
- *  mov ah,9h     ; set AH=9 (DOS function "print string")
- *  int 21h
- *  pop ax        ; restore registers to their previous values
- *  pop dx
- *  pop ds
+ * Generates inline-asm C files that print each message from the code segment (not the TSR's data).
  */
 
 #include <stdio.h>

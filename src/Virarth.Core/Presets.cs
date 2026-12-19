@@ -1,9 +1,6 @@
 ﻿namespace Virarth;
 
-/// <summary>
-/// A fixed hardware profile known to work with a given Windows version.
-/// Everything here is emulated by QEMU (TCG) so the guest sees the same machine on any host.
-/// </summary>
+/// <summary>A fixed hardware profile known to work with a given Windows version.</summary>
 public sealed record Preset(
     string Id,
     string Name,
@@ -17,19 +14,14 @@ public sealed record Preset(
     string[] Notes,      // for the CLI (mentions its options)
     string[] GuiNotes,   // the same advice for the GUI, in Japanese
     bool UsbTablet = false,   // a USB tablet as the mouse: absolute pointer with the guest's own HID driver
-    string Accel = "tcg");    // a new VM's accel: "whpx" for NT, if the host has Windows Hypervisor Platform (VmOps.Create)
+    string Accel = "tcg",     // a new VM's accel: "whpx" for NT, if the host has Windows Hypervisor Platform (VmOps.Create)
+    string SoundCard = "sb16",    // VmConfig.SoundCard of a new VM
+    int Cores = 1);               // VmConfig.Cores of a new VM
 
 public static class Presets
 {
-    /// <summary>
-    /// The guest instructions per second at most for "period" CPU speed (VmConfig.CpuSpeed), about a CPU of the OS's
-    /// time. Passed as -accel tcg,ips-limit (Virarth's QEMU, virarth-ips-limit.patch), which only counts; until
-    /// 2026-12-03 this was an icount shift (4, 3, 2), which made the guest much slower while it drew on the screen.
-    /// Old DOS programs stop on fast CPUs: Turbo Pascal's CRT Delay calibration (a 5-instruction loop) fails beyond
-    /// 65535 * 55 ≈ 3.6 million loops a tick, i.e. from ~328 MIPS. win31 and win95 stay well below that (win31 at 62.5
-    /// measured ~0.56 million loops a tick): they are the VMs for DOS software. win98/winme are the speed of their
-    /// day instead (the user's choice, 2026-12-03: "MS-DOS is the sacrifice"), so such programs stop there.
-    /// </summary>
+    /// <summary>Max guest IPS at "period" speed (-accel tcg,ips-limit). Turbo Pascal's CRT Delay fails from ~328 MIPS:
+    /// win31/win95 stay below that for DOS software; win98/winme run at the speed of their day.</summary>
     public static long PeriodIps(string preset) => preset switch
     {
         "win31" => 62_500_000,              // a Pentium 75-90 / fast 486
@@ -39,28 +31,32 @@ public static class Presets
         _ => 250_000_000,                   // a Pentium II 300 (win2000)
     };
 
-    /// <summary>
-    /// Whether this VM is Windows 95 that Virarth Tools have not yet fixed for fast CPUs. Windows 95 stops at boot
-    /// ("Windows protection error", while initializing IOS or NDIS, or with no device named) when a timing loop seems
-    /// to take under 1-3 ms; see FixFastCpu in agent\virarthagent.c. Without a limit it failed every time; under
-    /// plain ips-limit (1000 MIPS, also 125) it failed about one start in three while the host was busy: credit
-    /// saved while QEMU was descheduled lets a loop run at the host's speed, and the guest's millisecond clock lags
-    /// when timer interrupts come late. icount shift=3 never failed but boots in ~160 s (2026-12-03).
-    /// </summary>
+    /// <summary>Windows 95 not yet fixed by the Tools for fast CPUs: it stops with a protection error when a timing loop
+    /// seems to take under 1-3 ms (FixFastCpu in agent\virarthagent.c).</summary>
     public static bool NeedsFastCpuFix(VmConfig vm) => vm.Preset == "win95" && !vm.FastCpuFixed;
 
-    /// <summary>
-    /// What an unfixed Windows 95 runs at, with ips-precise (no credit, the limit kept over every ~50 us). At 125
-    /// MIPS that still failed 2 starts in 6 (IOS) on an idle host; at 50 MIPS 6 of 6 started, also with two more
-    /// QEMUs running (2026-12-03). The desktop still comes in under 90 s.
-    /// </summary>
+    /// <summary>Windows 95/98/Me, installed without ACPI, find the PCI bus through the PnP BIOS device list (Vm.PnpBios).</summary>
+    public static bool UsesPnpBios(string preset) => preset is "win95" or "win98" or "winme";
+
+    /// <summary>The Tools' std VGA driver can replace Cirrus: vmdisp9x on 9x, Virarth VGA on NT 4.0 / 2000 / XP.</summary>
+    public static bool HasStdVgaDriver(string preset) => UsesPnpBios(preset) || preset is "nt4" or "win2000" or "winxp";
+
+    /// <summary>Up to Windows 2000; the winxp preset (Core 2 Duo) is beyond what emulation reaches anyway.</summary>
+    public static bool AllowsPeriod(string preset) => preset != "winxp";
+
+    /// <summary>AC97 is a PCI card: everything from Windows 95 on can take it (with a driver); Windows 3.1 keeps the SB16.</summary>
+    public static bool AllowsAc97(string preset) => preset != "win31";
+
+    /// <summary>The guest has a driver for QEMU's USB tablet: not DOS / 3.1 and not NT 4.0 (no USB).</summary>
+    public static bool AllowsUsbTablet(string preset) => preset is not ("win31" or "nt4");
+    /// <summary>9x can take the USB tablet (98 and later have HID; 95 only with the USB supplement), but PS/2
+    /// with vmmouse is the way recommended there.</summary>
+    public static bool RecommendsUsbTablet(string preset) => preset is "win2000" or "winxp";
+
+    /// <summary>Precise ips-limit for an unfixed Windows 95: at 125 MIPS it still failed sometimes, at 50 never.</summary>
     public const long UnfixedWin95Ips = 50_000_000;
 
-    /// <summary>
-    /// The instructions-per-second cap for this start (-accel tcg,ips-limit), or null for none. Period speed is
-    /// PeriodIps. An unfixed Windows 95 (NeedsFastCpuFix) is held at UnfixedWin95Ips, precise, at "off" and period
-    /// speed alike. Once Tools patched it, "off" is the host's full speed.
-    /// </summary>
+    /// <summary>The -accel tcg,ips-limit cap for this start, or null: PeriodIps, or UnfixedWin95Ips (precise) for an unfixed Windows 95.</summary>
     public static (long Ips, bool Precise)? SpeedCap(VmConfig vm)
     {
         if (NeedsFastCpuFix(vm) && (vm.PeriodSpeed || vm.Speed == "off"))
@@ -94,12 +90,8 @@ public static class Presets
     [
         new("win31", "Windows 3.1 (on MS-DOS)",
             Cpu: "486", RamMb: 16, DiskSize: "500M",
-            // No icount, for the sound. Under shift=auto Windows 3.1 (it never halts the CPU) ran its clock 0.2 s
-            // ahead of and 0.7 s behind real time, and QEMU's audio runs on that clock: a 10 s sound took 14 s and
-            // crackled ~8 times a second. icount also slows TCG down a lot (Windows 3.1 got ~15-60 MIPS), so even
-            // a speed cap kept on real time still crackled when the host was busy: the guest's driver could not
-            // refill its DMA buffer in time. Without icount: 0 breaks. The price: DOS sees the host's speed
-            // (~2000 MIPS), too fast for Turbo Pascal programs ("Runtime error 200") -> lower the CPU limit.
+            // No icount: Windows 3.1 never halts the CPU, so icount skews its clock and the sound crackles. DOS then sees
+            // the host's speed, too fast for Turbo Pascal ("Runtime error 200"): lower the CPU limit.
             Vga: "std", Nic: "ne2k_isa", Acpi: false, Speed: "off",
             Notes:
             [
@@ -139,9 +131,7 @@ public static class Presets
             ]),
         new("win98", "Windows 98 SE",
             Cpu: "pentium2", RamMb: 256, DiskSize: "8G",
-            // No icount: under shift=auto the guest got ~550 MIPS instead of ~1300, and while Windows drew (dragging a
-            // window on Cirrus) ~7-10 MIPS instead of ~300-500 (2026-12-03, README "win98 が速度 off の理由").
-            // A fixed shift is worse still (parts of the boot crawl).
+            // No icount: it slows the guest down a lot, worst while Windows draws; a fixed shift is worse still.
             Vga: "cirrus", Nic: "pcnet", Acpi: true, Speed: "off",
             Notes:
             [
@@ -207,6 +197,31 @@ public static class Presets
                 "Windows 2000 の CD から、そのまま起動してインストールできます。",
             ],
             UsbTablet: true, Accel: "whpx"),
+        new("winxp", "Windows XP (experimental)",
+            Cpu: "core2duo", RamMb: 2048, DiskSize: "40G",
+            // Std VGA: XP's Cirrus driver stops at 16-bit colour; VIRVGA (Tools CD) gives 32-bit.
+            Vga: "std", Nic: "rtl8139", Acpi: true, Speed: "auto",
+            Notes:
+            [
+                "Experimental (full support planned for Virarth 2.0). A late-XP PC (2008-2014, SP3): Core 2 Duo (1 core for now), 2GB, 40GB. The same base as win2000: ACPI, WHPX, a USB tablet as the mouse (XP's own HID driver, absolute pointer).",
+                "Sound is an AC97 and the network an RTL8139: Windows XP has drivers for both. The display is standard VGA, for Virarth VGA (Virarth's own driver, up to 1920x1200 in 32-bit colour): XP itself has no driver for it, so until it is in the screen is 640x480, 16 colours. Install it from the Tools CD: VIRVGA\\VVINST.EXE (--vga cirrus gives XP's own driver instead, up to 16-bit colour).",
+                "Install with 1 core: with 2 cores on WHPX, Setup stops (a known issue, not being worked on). XP picks its HAL in Setup, so an XP installed with 1 core keeps using 1. No period speed (emulation can't reach a late-XP PC).",
+                "Keep the disk at 128GB or less (XP without SP1 can't use more; nothing from XP's time needs it).",
+                "Windows XP asks for activation again when the hardware changes a lot: change the CPU, network or sound card only when you have to.",
+                "The Windows XP CD is bootable: start with --cd <iso> --boot cd.",
+            ],
+            GuiNotes:
+            [
+                "試験的です（Virarth 2.0 で本格対応の予定）。XP 後期（2008〜2014 年、SP3）の PC です：Core 2 Duo（1 コアで動かします）、メモリ 2GB、ディスク 40GB。マウスは USB タブレット（XP 付属のドライバで、画面に閉じ込められずに動きます）。",
+                "サウンドは AC97、ネットワークは RTL8139 です。どちらも XP 付属のドライバで動きます。",
+                "画面は標準 VGA です。Virarth の画面ドライバ「Virarth VGA」（最大 1920×1200・32 ビット カラー）用で、XP 自体にはドライバがないため、入れるまでは 640×480・16 色です。Virarth Tools の CD の VIRVGA\\VVINST.EXE で入れてください（設定で Cirrus にすると、XP 付属のドライバで 16 ビット カラーまで出ます）。",
+                "1 コアで入れてください。WHPX で 2 コアにすると、XP のセットアップが止まります（既知の問題です）。XP はセットアップのときにコア数に合わせた作りになるので、1 コアで入れた XP は 1 コアのまま使います。",
+                "ディスクは 128GB 以下に（サービスパックなしの XP はそれより大きいディスクを扱えません。当時のソフトにはそれで十分です）。",
+                "XP はハードウェアが大きく変わるとライセンス認証をやり直すよう求めます。CPU・ネットワーク・サウンドは、必要なときだけ変えてください。",
+                "Windows XP の CD から、そのまま起動してインストールできます。",
+            ],
+            UsbTablet: true, Accel: "whpx", SoundCard: "ac97"),
+            // 1 core: XP Setup hangs with 2 cores on WHPX (known issue).
     ];
 
     public static Preset? Find(string id) =>

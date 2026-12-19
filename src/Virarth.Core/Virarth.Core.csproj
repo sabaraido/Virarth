@@ -2,6 +2,7 @@
 
   <!-- Everything the CLI (virarthctl.exe) and the GUI (Virarth.exe) share. -->
   <PropertyGroup>
+    <Version>2.0.0</Version>
     <TargetFramework>net9.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -10,12 +11,13 @@
     <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
 
-  <!-- Copied next to every exe that references this library. -->
   <ItemGroup>
     <None Include="..\..\LICENSE;..\..\THIRD_PARTY.md" CopyToOutputDirectory="PreserveNewest" />
-    <!-- Guest agent, built by agent\build.ps1; goes on the Virarth Tools CD. -->
+    <!-- Guest agent (agent\build.ps1), on the Tools CD. -->
     <None Include="..\..\agent\out\VIRAGT.EXE" Link="tools\VIRAGT.EXE" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\agent\out\VIRAGT.EXE')" />
     <None Include="..\..\agent\out\VIRHLT.VXD" Link="tools\VIRHLT.VXD" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\agent\out\VIRHLT.VXD')" />
+    <!-- VIRVGA, the NT 4.0 / 2000 / XP display driver for -vga std, on the CD as VIRVGA\. -->
+    <None Include="..\..\agent\out\VIRVGA.SYS;..\..\agent\out\VIRVGAD.DLL;..\..\agent\out\VIRVGA.INF;..\..\agent\out\VVINST.EXE" Link="tools\virvga\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\agent\out\VIRVGA.SYS')" />
     <!-- vmdisp9x 2D display driver (MIT, https://github.com/JHRobotics/vmdisp9x), goes on the CD as DISPLAY\. -->
     <!-- qemu-3dfx guest wrappers (GPL-2.0, https://github.com/kjliew/qemu-3dfx), go on the CD as 3DFX\. -->
     <None Include="..\..\agent\vendor\qemu-3dfx\*" Link="tools\3dfx\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
@@ -37,8 +39,7 @@
     <None Include="..\..\agent\vendor\winvbe\WINVBE.DRV;..\..\agent\vendor\winvbe\WINVBE.386;..\..\agent\vendor\winvbe\WINVBE.TXT;..\..\agent\vendor\winvbe\WVBSRC.ZIP;..\..\agent\vendor\winvbe\GPL3.TXT" Link="tools\dos\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- Virarth's QEMU (qemu-3dfx\build-qemu11.sh, then package.sh), copied to "qemu" next to the exes: that is the
-       only QEMU Virarth runs (Qemu.Dir). Override the folder with -p:VirarthQemuDir=... -->
+  <!-- Virarth's QEMU, copied to "qemu" next to the exes; override with -p:VirarthQemuDir=... -->
   <PropertyGroup>
     <VirarthQemuDir Condition="'$(VirarthQemuDir)' == ''">$(USERPROFILE)\qemu3dfx-build\dist\qemu</VirarthQemuDir>
   </PropertyGroup>

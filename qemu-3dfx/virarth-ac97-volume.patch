@@ -1,0 +1,56 @@
+Virarth: AC97 master and PCM out volumes are added up in dB (1.5 dB steps) instead of along a straight line,
+so the guest's volume control is heard as it should.
+
+--- a/hw/audio/ac97.c
++++ b/hw/audio/ac97.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <math.h>
+ #include "hw/audio/model.h"
+ #include "qemu/audio.h"
+ #include "hw/pci/pci_device.h"
+@@ -402,19 +403,34 @@
+     }
+ }
+ 
++/*
++ * Virarth: the master and PCM out registers are attenuations in 1.5 dB steps (master 0-63, PCM 0-31 with 8 as
++ * 0 dB). QEMU turned the steps into a straight line, so halfway on the slider (about -24 dB) still played at half
++ * the level and the volume control seemed to do nothing. Now the steps add up in dB, as on a real codec.
++ */
++static uint8_t ac97_level(int master, int pcm)
++{
++    double db = -1.5 * master - 1.5 * (pcm - 8);
++    double lin = 255.0 * pow(10.0, db / 20.0);
++
++    if (master >= 63 || lin < 1.0) {
++        return 0;
++    }
++    return lin > 255.0 ? 255 : (uint8_t)(lin + 0.5);
++}
++
+ static void update_combined_volume_out(AC97LinkState *s)
+ {
+-    uint8_t lvol, rvol, plvol, prvol;
++    uint8_t lvol, rvol;
+     int mute, pmute;
++    uint16_t m = mixer_load(s, AC97_Master_Volume_Mute);
++    uint16_t p = mixer_load(s, AC97_PCM_Out_Volume_Mute);
+ 
+-    get_volume(mixer_load(s, AC97_Master_Volume_Mute), 0x3f, 1,
+-               &mute, &lvol, &rvol);
+-    get_volume(mixer_load(s, AC97_PCM_Out_Volume_Mute), 0x1f, 1,
+-               &pmute, &plvol, &prvol);
+-
++    mute = (m >> MUTE_SHIFT) & 1;
++    pmute = (p >> MUTE_SHIFT) & 1;
+     mute = mute | pmute;
+-    lvol = (lvol * plvol) / 255;
+-    rvol = (rvol * prvol) / 255;
++    lvol = ac97_level((m >> 8) & 0x3f, (p >> 8) & 0x1f);
++    rvol = ac97_level(m & 0x3f, p & 0x1f);
+ 
+     audio_be_set_volume_out_lr(s->audio_be, s->voice_po, mute, lvol, rvol);
+ }
