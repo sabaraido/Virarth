@@ -24,6 +24,7 @@ foreach ($p in 'Virarth.Cli', 'Virarth.Gui') {
 }
 Get-ChildItem $stage -Filter *.pdb | Remove-Item
 Copy-Item (Join-Path $root 'README.md') $stage
+Copy-Item (Join-Path $root 'README.ja.md') $stage
 Copy-Item (Join-Path $root 'KNOWN_ISSUES.md') $stage
 
 foreach ($f in 'Virarth.exe', 'virarthctl.exe', 'qemu\qemu-system-i386.exe', 'tools\VIRAGT.EXE', 'LICENSE', 'THIRD_PARTY.md', 'KNOWN_ISSUES.md') {

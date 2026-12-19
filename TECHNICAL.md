@@ -1,6 +1,6 @@
 ﻿# Virarth 技術情報
 
-Virarth Beta 2.0「Critical Soaring」の、しくみ・設定・ビルド・確かめたことの詳しい説明。概要は [README.md](README.md)、
+Virarth Beta 2.0「Critical Soaring」の、しくみ・設定・ビルド・確かめたことの詳しい説明。概要は [README.ja.md](README.ja.md)、
 分かっている問題と回り道は [KNOWN_ISSUES.md](KNOWN_ISSUES.md)。
 
 古いWindows（3.1 / 95 / 98 / Me / NT 4.0 / 2000 / XP）専用の、**ハードウェア完全固定**な QEMU ランチャー。
